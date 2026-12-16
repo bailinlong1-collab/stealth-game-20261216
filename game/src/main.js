@@ -7,6 +7,8 @@
 import { LEVELS, TILE, COLS, ROWS } from './levels.js';
 import { initAudio, toggleMute, isMuted, sfx } from './audio.js';
 
+import { drawCloseView, closeCamera } from './close-view.js';
+
 const W = 1280, H = 800, HUD = 80;
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
@@ -24,7 +26,7 @@ const tileCenter = (tx, ty) => ({ x: tx * TILE + TILE / 2, y: HUD + ty * TILE + 
 const hash = (x, y, s = 0) => {
   let h = (x * 374761393 + y * 668265263 + s * 1442695041) | 0;
   h = (h ^ (h >> 13)) | 0; h = Math.imul(h, 1274126177);
-  return ((h ^ (h >> 16)) >>> 0) / 4294967295;
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
 };
 
 const SOLID = new Set(['#', 'C']);
@@ -35,9 +37,27 @@ let levelIndex = 0;
 let level = null;               // runtime level state
 let showHelp = false;
 let shotMode = null;
+// Hold V for the close tracking camera. The normal tactical view is unchanged.
+const closeView = () => shotMode === 'cover' || (!shotMode && screen === 'play' && keys.has('v'));
+
 let elapsed = 0;                // global clock for animation
-let campaign = { detections: 0, time: 0, levels: 0 };
+let runMode = 'campaign';       // campaign | single
+let campaignResults = [];       // indexed by levelIndex: { time, detections, pebblesUsed }
 let buttons = [];
+
+function campaignTotals() {
+  let detections = 0, time = 0, levels = 0, pebblesUsed = 0;
+  for (let i = 0; i < LEVELS.length; i++) {
+    const r = campaignResults[i];
+    if (r) {
+      detections += r.detections;
+      time += r.time;
+      pebblesUsed += r.pebblesUsed;
+      levels++;
+    }
+  }
+  return { detections, time, levels, pebblesUsed };
+}
 
 const keys = new Set();
 const mouse = { x: W / 2, y: H / 2, down: false };
@@ -50,46 +70,159 @@ addEventListener('keydown', (e) => {
   initAudio();
   if (k === 'm') { toggleMute(); toast(isMuted() ? 'Sound off' : 'Sound on'); }
   if (screen === 'title') {
+    if (showHelp) {
+      if (k === 'escape' || k === 'enter' || k === ' ' || k === 'h') { showHelp = false; sfx.ui(); }
+      return;
+    }
     if (k === 'enter' || k === ' ') startCampaign();
-    if (k === 'h') showHelp = !showHelp;
+    if (k === 'h') { showHelp = true; sfx.ui(); }
     if (['1', '2', '3'].includes(k)) startLevel(Number(k) - 1, true);
   } else if (screen === 'intro') {
     if (k === 'enter' || k === ' ') { screen = 'play'; sfx.ui(); }
+    if (k === 'escape') { showHelp = false; screen = 'title'; }
   } else if (screen === 'play') {
     if (k === 'f') dropSmoke();
     if (k === 'e') useDoor();
     if (k === 'r') restartLevel();
-    if (k === 'escape') { screen = 'title'; }
+    if (k === 'escape') { showHelp = false; screen = 'title'; }
   } else if (screen === 'caught') {
     if (k === 'r' || k === 'enter' || k === ' ') restartLevel();
-    if (k === 'escape') screen = 'title';
+    if (k === 'escape') { showHelp = false; screen = 'title'; }
   } else if (screen === 'complete') {
     if (k === 'enter' || k === ' ') nextLevel();
     if (k === 'r') restartLevel();
+    if (k === 'escape') { showHelp = false; screen = 'title'; }
   } else if (screen === 'campaign') {
-    if (k === 'enter' || k === ' ' || k === 'escape') screen = 'title';
+    if (k === 'enter' || k === ' ' || k === 'escape') { showHelp = false; screen = 'title'; }
   }
 });
 addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
+addEventListener('blur', () => { keys.clear(); mouse.down = false; });
+document.addEventListener('visibilitychange', () => { if (document.hidden) { keys.clear(); mouse.down = false; } });
 
 function canvasPos(e) {
   const r = canvas.getBoundingClientRect();
-  return { x: (e.clientX - r.left) * (W / r.width), y: (e.clientY - r.top) * (H / r.height) };
+  const x = (e.clientX - r.left) * (W / r.width), y = (e.clientY - r.top) * (H / r.height);
+  return { x, y };
+}
+// Keep screen-space pointer coordinates across camera switches and movement.
+function aimTarget({x, y}) {
+  if (!closeView() || y < HUD) return { x, y };
+  const cam = closeCamera(level.player, W, H, HUD);
+  return { x: cam.x + x / cam.z, y: cam.y + (y - HUD) / cam.z };
 }
 canvas.addEventListener('mousemove', (e) => { const p = canvasPos(e); mouse.x = p.x; mouse.y = p.y; });
 canvas.addEventListener('mousedown', (e) => {
   initAudio();
-  const p = canvasPos(e); mouse.x = p.x; mouse.y = p.y; mouse.down = true;
+  const p = canvasPos(e); mouse.x = p.x; mouse.y = p.y;
+  if (e.button !== 0) return;
+  mouse.down = true;
   for (const b of buttons) {
     if (p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h) { b.action(); return; }
   }
-  if (screen === 'play') throwPebble(p.x, p.y);
-  else if (screen === 'intro') { screen = 'play'; sfx.ui(); }
+  if (screen === 'play') {
+    if (p.y >= HUD) {
+      const target = aimTarget(p);
+      throwPebble(target.x, target.y);
+    }
+  } else if (screen === 'intro') { screen = 'play'; sfx.ui(); }
 });
-addEventListener('mouseup', () => { mouse.down = false; });
-canvas.addEventListener('contextmenu', (e) => { e.preventDefault(); if (screen === 'play') dropSmoke(); });
+addEventListener('mouseup', (e) => { if (e.button === 0) mouse.down = false; });
+canvas.addEventListener('contextmenu', (e) => {
+  e.preventDefault();
+  initAudio();
+  if (screen === 'play') dropSmoke();
+});
 
 // ---------------------------------------------------------------- levels
+
+function worldToTile(px, py) {
+  return {
+    tx: clamp(Math.floor(px / TILE), 0, COLS - 1),
+    ty: clamp(Math.floor((py - HUD) / TILE), 0, ROWS - 1),
+  };
+}
+function isWalkableTile(L, tx, ty) {
+  if (tx < 0 || ty < 0 || tx >= COLS || ty >= ROWS) return false;
+  const ch = L.grid[ty][tx];
+  if (SOLID.has(ch)) return false;
+  if (ch === 'D' && !L.doorOpen) return false;
+  return true;
+}
+function nearestWalkableTile(L, tx, ty) {
+  if (isWalkableTile(L, tx, ty)) return { tx, ty };
+  let best = null, bestD = Infinity;
+  for (let rad = 1; rad <= 6; rad++) {
+    for (let dy = -rad; dy <= rad; dy++) {
+      for (let dx = -rad; dx <= rad; dx++) {
+        if (Math.abs(dx) !== rad && Math.abs(dy) !== rad) continue;
+        const nx = tx + dx, ny = ty + dy;
+        if (isWalkableTile(L, nx, ny)) {
+          const d = dx * dx + dy * dy;
+          if (d < bestD) { bestD = d; best = { tx: nx, ty: ny }; }
+        }
+      }
+    }
+    if (best) return best;
+  }
+  return { tx: clamp(tx, 1, COLS - 2), ty: clamp(ty, 1, ROWS - 2) };
+}
+function findTilePath(L, startTx, startTy, goalTx, goalTy) {
+  if (startTx === goalTx && startTy === goalTy) return [];
+  if (!isWalkableTile(L, goalTx, goalTy)) return null;
+  const total = COLS * ROWS;
+  const visited = new Uint8Array(total);
+  const parent = new Int16Array(total).fill(-1);
+  const qx = new Int16Array(total);
+  const qy = new Int16Array(total);
+  let head = 0, tail = 0;
+  const sIdx = startTy * COLS + startTx;
+  const gIdx = goalTy * COLS + goalTx;
+  visited[sIdx] = 1;
+  qx[tail] = startTx; qy[tail] = startTy; tail++;
+  const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+  let found = false;
+  while (head < tail) {
+    const cx = qx[head], cy = qy[head]; head++;
+    const cIdx = cy * COLS + cx;
+    if (cIdx === gIdx) { found = true; break; }
+    for (let i = 0; i < 4; i++) {
+      const nx = cx + dirs[i][0], ny = cy + dirs[i][1];
+      if (!isWalkableTile(L, nx, ny)) continue;
+      const nIdx = ny * COLS + nx;
+      if (visited[nIdx]) continue;
+      visited[nIdx] = 1;
+      parent[nIdx] = cIdx;
+      qx[tail] = nx; qy[tail] = ny; tail++;
+    }
+  }
+  if (!found) return null;
+  const rev = [];
+  let cur = gIdx;
+  while (cur !== -1 && cur !== sIdx) {
+    rev.push(tileCenter(cur % COLS, Math.floor(cur / COLS)));
+    cur = parent[cur];
+  }
+  rev.reverse();
+  return rev;
+}
+function validateRouteTiles(L, label, rawTiles, warnings) {
+  const safe = rawTiles.map(([tx, ty], wi) => {
+    if (!isWalkableTile(L, tx, ty)) {
+      const fb = nearestWalkableTile(L, tx, ty);
+      warnings.push(`${label} wp[${wi}] (${tx},${ty}) blocked; snapped to (${fb.tx},${fb.ty})`);
+      return [fb.tx, fb.ty];
+    }
+    return [tx, ty];
+  });
+  for (let i = 0; i < safe.length; i++) {
+    const a = safe[i], b = safe[(i + 1) % safe.length];
+    if (findTilePath(L, a[0], a[1], b[0], b[1]) === null) {
+      warnings.push(`${label} segment ${i}->${(i + 1) % safe.length} (${a[0]},${a[1]})->(${b[0]},${b[1]}) unreachable`);
+    }
+  }
+  return safe.map(([tx, ty]) => tileCenter(tx, ty));
+}
 
 function loadLevel(index) {
   const def = LEVELS[index];
@@ -99,27 +232,48 @@ function loadLevel(index) {
     pebbles: def.pebbles, smoke: def.smoke,
     hasParcel: false, hasKey: false, doorOpen: false,
     player: { x: 60, y: HUD + 60, dir: 0, speed: 0, sneak: false, stepT: 0, moving: false },
-    guards: [], cameras: [], particles: [], pebbleFlights: [], smokes: [],
-    parcel: null, key: null, exit: null, lamps: [], toast: null, toastT: 0,
-    shake: 0, flash: 0, seen: 0,
+    guards: [], cameras: [], particles: [], pebbleFlights: [], smokes: [], ripples: [],
+    parcel: null, key: null, exit: null, exits: [], lamps: [], toast: null, toastT: 0,
+    shake: 0, flash: 0, seen: 0, validationWarnings: [],
   };
   for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) {
     const ch = grid[y][x]; const c = tileCenter(x, y);
     if (ch === 'P') { L.player.x = c.x; L.player.y = c.y; grid[y][x] = '.'; }
     if (ch === '*') L.parcel = { x: c.x, y: c.y, taken: false };
     if (ch === 'K') L.key = { x: c.x, y: c.y, taken: false };
-    if (ch === 'X' && !L.exit) L.exit = { x: c.x, y: c.y };
+    if (ch === 'X') L.exits.push({ x: c.x, y: c.y });
     if (ch === 'L') L.lamps.push({ x: c.x, y: c.y, phase: hash(x, y, 7) * 6.28 });
   }
+  if (L.exits.length > 0) {
+    const mid = L.exits[Math.floor(L.exits.length / 2)];
+    L.exit = { x: mid.x, y: mid.y };
+  }
   L.guards = def.guards.map((g, i) => {
-    const start = tileCenter(g.patrol[0][0], g.patrol[0][1]);
+    const patrol = validateRouteTiles(L, `L${index + 1} G${i} patrol`, g.patrol, L.validationWarnings);
+    const parcelPatrol = g.parcelPatrol
+      ? validateRouteTiles(L, `L${index + 1} G${i} parcelPatrol`, g.parcelPatrol, L.validationWarnings)
+      : null;
+    let parcelAlertTarget = null;
+    if (g.parcelAlertTarget) {
+      const [atx, aty] = g.parcelAlertTarget;
+      const safeT = isWalkableTile(L, atx, aty) ? { tx: atx, ty: aty } : nearestWalkableTile(L, atx, aty);
+      parcelAlertTarget = tileCenter(safeT.tx, safeT.ty);
+    }
+    const start = patrol[0];
+    const initDir = patrol.length > 1
+      ? Math.atan2(patrol[1].y - start.y, patrol[1].x - start.x)
+      : i * 1.7;
     return {
-      x: start.x, y: start.y, dir: i * 1.7, patrol: g.patrol.map(([x, y]) => tileCenter(x, y)),
-      wp: 1 % g.patrol.length, speedMul: g.speed, state: 'patrol', meter: 0,
+      x: start.x, y: start.y, dir: initDir, patrol, parcelPatrol, parcelAlertTarget,
+      wp: 1 % patrol.length, speedMul: g.speed, state: 'patrol', meter: 0,
       waitT: 0, lookDir: 0, target: null, lastSeen: null, loseT: 0, stepT: hash(i, 3) * 0.4,
+      path: [], pathGoalKey: '', stuckT: 0, giveUpT: 0, rerouted: false,
       range: 235, fov: 1.15, id: i,
     };
   });
+  if (L.validationWarnings.length > 0) {
+    console.warn('[Moonlit Courier] Patrol validation warnings:', L.validationWarnings);
+  }
   L.cameras = def.cameras.map((c) => {
     const p = tileCenter(c.x, c.y);
     return { x: p.x, y: p.y, base: c.base, sweep: c.sweep, period: c.period, dir: c.base, meter: 0, range: 215, fov: 0.85, cooldown: 0 };
@@ -166,6 +320,29 @@ function moveCircle(e, dx, dy, r) {
   e.x = clamp(e.x, 18, W - 18);
   e.y = clamp(e.y, HUD + 18, H - 18);
 }
+function hasClearMoveLine(ax, ay, bx, by, r = 11) {
+  const d = dist(ax, ay, bx, by);
+  const steps = Math.max(1, Math.ceil(d / 6));
+  const off = r * 0.78;
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    const x = ax + (bx - ax) * t, y = ay + (by - ay) * t;
+    if (isSolidAt(x, y) || isSolidAt(x - off, y - off) || isSolidAt(x + off, y - off)
+      || isSolidAt(x - off, y + off) || isSolidAt(x + off, y + off)) {
+      return false;
+    }
+  }
+  return true;
+}
+function hasNoWallBetween(ax, ay, bx, by) {
+  const d = dist(ax, ay, bx, by);
+  const steps = Math.max(1, Math.ceil(d / 5));
+  for (let i = 1; i < steps; i++) {
+    const t = i / steps;
+    if (isSolidAt(ax + (bx - ax) * t, ay + (by - ay) * t)) return false;
+  }
+  return true;
+}
 function lineOfSight(ax, ay, bx, by) {
   const d = dist(ax, ay, bx, by);
   const steps = Math.max(1, Math.ceil(d / 7));
@@ -189,12 +366,15 @@ function toast(text) {
 // ---------------------------------------------------------------- actions
 
 function startCampaign() {
-  campaign = { detections: 0, time: 0, levels: 0 };
+  runMode = 'campaign';
+  campaignResults = [];
   startLevel(0, false);
 }
 function startLevel(index, single) {
   levelIndex = index;
-  if (single) campaign = { detections: 0, time: 0, levels: 0 };
+  showHelp = false;
+  runMode = single ? 'single' : 'campaign';
+  if (single) campaignResults = [];
   loadLevel(index);
   screen = 'intro';
   sfx.ui();
@@ -205,28 +385,55 @@ function restartLevel() {
   sfx.ui();
 }
 function nextLevel() {
+  if (runMode === 'single') {
+    if (levelIndex + 1 < LEVELS.length) startLevel(levelIndex + 1, true);
+    else screen = 'title';
+    return;
+  }
   if (levelIndex + 1 >= LEVELS.length) { screen = 'campaign'; return; }
   startLevel(levelIndex + 1, false);
 }
 
 function throwPebble(tx, ty) {
   const L = level, p = L.player;
+  if (ty < HUD) return;
   if (L.pebbles <= 0) { toast('No pebbles left'); return; }
   const d = dist(p.x, p.y, tx, ty);
   const maxRange = 330;
   const t = d > maxRange ? maxRange / d : 1;
-  const gx = p.x + (tx - p.x) * t, gy = Math.max(HUD + 16, p.y + (ty - p.y) * t);
+  let gx = clamp(p.x + (tx - p.x) * t, 20, W - 20);
+  let gy = clamp(p.y + (ty - p.y) * t, HUD + 20, H - 20);
+  // Stop pebbles before solid stone walls / closed doors so they never land inside masonry.
+  const steps = Math.max(1, Math.ceil(dist(p.x, p.y, gx, gy) / 6));
+  let lx = p.x, ly = p.y;
+  for (let i = 1; i <= steps; i++) {
+    const k = i / steps;
+    const nx = p.x + (gx - p.x) * k, ny = p.y + (gy - p.y) * k;
+    const ch = tileAt(nx, ny);
+    if (ch === '#' || (ch === 'D' && !L.doorOpen)) { gx = lx; gy = ly; break; }
+    lx = nx; ly = ny;
+  }
+  if (isSolidAt(gx, gy)) {
+    const wt = worldToTile(gx, gy);
+    const fb = nearestWalkableTile(L, wt.tx, wt.ty);
+    const c = tileCenter(fb.tx, fb.ty);
+    gx = c.x; gy = c.y;
+  }
   L.pebbles--; L.pebblesUsed++;
-  L.pebbleFlights.push({ x0: p.x, y0: p.y, x1: gx, y1: gy, t: 0, dur: 0.38 + d / 1400 });
+  L.pebbleFlights.push({ x0: p.x, y0: p.y, x1: gx, y1: gy, t: 0, dur: 0.34 + dist(p.x, p.y, gx, gy) / 1400 });
   p.dir = Math.atan2(gy - p.y, gx - p.x);
   sfx.pebbleThrow();
 }
 function pebbleLands(x, y) {
   sfx.pebbleLand();
   ring(x, y, '#ffd98a');
+  level.ripples.push(
+    { x, y, r: 10, maxR: 155, life: 0.95, maxLife: 0.95 },
+    { x, y, r: 4, maxR: 105, life: 0.72, maxLife: 0.72 },
+  );
   for (const g of level.guards) {
-    if (g.state !== 'alert' && dist(g.x, g.y, x, y) < 285 && lineOfSight(g.x, g.y, x, y) !== null) {
-      if (dist(g.x, g.y, x, y) < 285) investigate(g, x, y, 0.45);
+    if (g.state !== 'alert' && dist(g.x, g.y, x, y) < 285) {
+      investigate(g, x, y, 0.45);
     }
   }
 }
@@ -269,10 +476,16 @@ function ring(x, y, color) {
 }
 function investigate(g, x, y, meterFloor) {
   if (g.state === 'alert') return;
+  const gt = worldToTile(x, y);
+  const safe = nearestWalkableTile(level, gt.tx, gt.ty);
+  const target = isWalkableTile(level, gt.tx, gt.ty) ? { x, y } : tileCenter(safe.tx, safe.ty);
   g.state = 'investigate';
-  g.target = { x, y };
+  g.target = target;
   g.meter = Math.max(g.meter, meterFloor);
   g.waitT = 0;
+  g.giveUpT = 0;
+  g.path = [];
+  g.pathGoalKey = '';
 }
 function raiseAlert(g) {
   if (g.state !== 'alert') {
@@ -284,6 +497,83 @@ function raiseAlert(g) {
   g.state = 'alert';
   g.meter = 1;
   g.loseT = 0;
+  g.path = [];
+  g.pathGoalKey = '';
+}
+function returnToPatrol(g) {
+  g.state = 'patrol';
+  g.waitT = 0;
+  g.giveUpT = 0;
+  g.meter = Math.min(g.meter, 0.3);
+  g.path = [];
+  g.pathGoalKey = '';
+  // Resume toward the nearest reachable patrol waypoint for natural recovery.
+  let bestWp = g.wp, bestD = Infinity;
+  for (let i = 0; i < g.patrol.length; i++) {
+    const d = dist(g.x, g.y, g.patrol[i].x, g.patrol[i].y);
+    if (d < bestD) { bestD = d; bestWp = i; }
+  }
+  g.wp = bestWp;
+}
+function steerGuardToward(g, goalX, goalY, speed, dt) {
+  const L = level;
+  let sx = goalX, sy = goalY;
+  const directClear = g.stuckT <= 0.15 && hasClearMoveLine(g.x, g.y, goalX, goalY, 12);
+  if (directClear) {
+    g.path = [];
+    g.pathGoalKey = '';
+  } else {
+    const curT = worldToTile(g.x, g.y);
+    const rawGoal = worldToTile(goalX, goalY);
+    const goalT = nearestWalkableTile(L, rawGoal.tx, rawGoal.ty);
+    const key = `${goalT.tx},${goalT.ty}:${L.doorOpen ? 1 : 0}`;
+    if (g.pathGoalKey !== key || g.path.length === 0 || g.stuckT > 0.3) {
+      const startT = isWalkableTile(L, curT.tx, curT.ty) ? curT : nearestWalkableTile(L, curT.tx, curT.ty);
+      const nextPath = findTilePath(L, startT.tx, startT.ty, goalT.tx, goalT.ty);
+      if (nextPath === null) {
+        g.path = [];
+        g.pathGoalKey = key;
+        return 'unreachable';
+      }
+      g.path = nextPath;
+      g.pathGoalKey = key;
+      g.stuckT = 0;
+    }
+    while (g.path.length > 0 && dist(g.x, g.y, g.path[0].x, g.path[0].y) < 12) {
+      g.path.shift();
+    }
+    while (g.path.length > 1 && hasClearMoveLine(g.x, g.y, g.path[1].x, g.path[1].y, 12)) {
+      g.path.shift();
+    }
+    if (g.path.length > 0) {
+      sx = g.path[0].x;
+      sy = g.path[0].y;
+    }
+  }
+
+  const dx = sx - g.x, dy = sy - g.y;
+  const d = Math.hypot(dx, dy);
+  if (d < 1) return 'arrived';
+  const ang = Math.atan2(dy, dx);
+  const diff = angDiff(ang, g.dir);
+  g.dir += clamp(diff, -dt * 6.0, dt * 6.0);
+  const turnFactor = Math.abs(diff) > 1.35 ? 0.45 : 1.0;
+  const step = speed * turnFactor * dt;
+  const before = { x: g.x, y: g.y };
+  moveCircle(g, (dx / d) * step, (dy / d) * step, 12);
+  if (dist(before.x, before.y, g.x, g.y) < step * 0.25) {
+    g.stuckT += dt;
+    // Gently center inside current tile to clear snagging wall corners.
+    const curT = worldToTile(g.x, g.y);
+    const center = tileCenter(curT.tx, curT.ty);
+    const cd = dist(g.x, g.y, center.x, center.y);
+    if (cd > 1) moveCircle(g, ((center.x - g.x) / cd) * step * 0.65, ((center.y - g.y) / cd) * step * 0.65, 12);
+  } else {
+    g.stuckT = Math.max(0, g.stuckT - dt * 2);
+  }
+  g.stepT -= dt;
+  if (g.stepT <= 0) { g.stepT = 0.42; dust(g.x, g.y, 'rgba(150,165,220,'); }
+  return 'moving';
 }
 
 // ---------------------------------------------------------------- update
@@ -340,45 +630,47 @@ function updateGuard(g, dt) {
     } else if (dist(g.x, g.y, wp.x, wp.y) < 12) {
       g.wp = (g.wp + 1) % g.patrol.length;
       g.waitT = 1.1;
+      g.path = [];
+      g.pathGoalKey = '';
     } else { tx = wp.x; ty = wp.y; speed = 74 * g.speedMul; }
   } else if (g.state === 'investigate') {
     const t = g.target || g.patrol[g.wp];
-    if (dist(g.x, g.y, t.x, t.y) > 16) { tx = t.x; ty = t.y; speed = 104 * g.speedMul; }
-    else {
+    g.giveUpT += dt;
+    if (dist(g.x, g.y, t.x, t.y) > 16 && g.giveUpT < 8.5) {
+      tx = t.x; ty = t.y; speed = 104 * g.speedMul;
+    } else {
       g.waitT += dt;
       g.dir += Math.sin(elapsed * 2.2 + g.id) * dt * 2.4;
-      if (g.waitT > 1.9) { g.state = 'patrol'; g.waitT = 0; g.meter = Math.min(g.meter, 0.3); }
+      if (g.waitT > 1.9) returnToPatrol(g);
     }
   } else if (g.state === 'alert') {
     const t = seen > 0 ? p : (g.lastSeen || p);
     if (seen > 0) g.loseT = 0; else g.loseT += dt;
     if (dist(g.x, g.y, t.x, t.y) > 8) { tx = t.x; ty = t.y; speed = 168 * g.speedMul; }
     if (g.loseT > 3.4) {
-      g.state = 'investigate'; g.target = { x: t.x, y: t.y }; g.waitT = 0; g.meter = 0.55;
+      g.state = 'investigate'; g.target = { x: t.x, y: t.y }; g.waitT = 0; g.giveUpT = 0; g.meter = 0.55;
+      g.path = []; g.pathGoalKey = '';
       toast('You shook them off… stay quiet');
     }
   }
 
   if (tx !== null) {
-    const ang = Math.atan2(ty - g.y, tx - g.x);
-    g.dir += clamp(angDiff(ang, g.dir), -dt * 3.4, dt * 3.4);
-    const step = speed * dt;
-    const before = { x: g.x, y: g.y };
-    moveCircle(g, Math.cos(g.dir) * step, Math.sin(g.dir) * step, 13);
-    if (dist(before.x, before.y, g.x, g.y) < step * 0.25) {
-      // Blocked by cover: nudge around it, or give up the waypoint.
-      moveCircle(g, Math.cos(g.dir + Math.PI / 2) * step, Math.sin(g.dir + Math.PI / 2) * step, 13);
-      if (g.state === 'patrol') g.waitT = Math.max(g.waitT, 0.4);
+    const status = steerGuardToward(g, tx, ty, speed, dt);
+    if (status === 'unreachable') {
+      if (g.state === 'investigate') {
+        g.giveUpT = 9;
+      } else if (g.state === 'patrol') {
+        g.wp = (g.wp + 1) % g.patrol.length;
+        g.waitT = 0.6;
+      }
     }
-    g.stepT -= dt;
-    if (g.stepT <= 0) { g.stepT = 0.42; dust(g.x, g.y, 'rgba(150,165,220,'); }
   }
 
   // Running feet carry. Sneaking feet do not.
   if (!p.sneak && p.moving && g.state === 'patrol' && dist(g.x, g.y, p.x, p.y) < 92) {
     investigate(g, p.x, p.y, 0.4);
   }
-  if (dist(g.x, g.y, p.x, p.y) < 27) caught(g);
+  if (dist(g.x, g.y, p.x, p.y) < 27 && hasNoWallBetween(g.x, g.y, p.x, p.y)) caught(g);
 }
 
 function dust(x, y, prefix) {
@@ -443,6 +735,14 @@ function update(dt) {
   }
   L.pebbleFlights = L.pebbleFlights.filter((f) => f.t < 1.05);
 
+  // --- sound ripples
+  for (const rp of L.ripples) {
+    rp.life -= dt;
+    const prog = 1 - clamp(rp.life / rp.maxLife, 0, 1);
+    rp.r = 10 + prog * (rp.maxR - 10);
+  }
+  L.ripples = L.ripples.filter((rp) => rp.life > 0);
+
   // --- smoke clouds grow, then thin out
   for (const s of L.smokes) {
     s.life -= dt;
@@ -473,14 +773,32 @@ function update(dt) {
   if (L.parcel && !L.parcel.taken && dist(p.x, p.y, L.parcel.x, L.parcel.y) < 30) {
     L.parcel.taken = true; L.hasParcel = true;
     sfx.pickup(); ring(L.parcel.x, L.parcel.y, '#ffd98a');
-    toast('Parcel secured. Now reach the moon gate — unseen.');
+    let reroutedAny = false;
+    for (const g of L.guards) {
+      if (g.parcelPatrol && !g.rerouted) {
+        g.rerouted = true;
+        g.patrol = g.parcelPatrol;
+        g.wp = 0;
+        g.path = [];
+        g.pathGoalKey = '';
+        g.waitT = 0;
+        if (g.state !== 'alert' && g.parcelAlertTarget) {
+          investigate(g, g.parcelAlertTarget.x, g.parcelAlertTarget.y, 0.35);
+        }
+        reroutedAny = true;
+      }
+    }
+    toast(reroutedAny
+      ? 'Parcel secured! A guard shifts to the lamplit east lane — slip to the moon gate.'
+      : 'Parcel secured. Now reach the moon gate — unseen.');
   }
   if (L.key && !L.key.taken && dist(p.x, p.y, L.key.x, L.key.y) < 30) {
     L.key.taken = true; L.hasKey = true;
     sfx.key(); ring(L.key.x, L.key.y, '#ffe9a8');
     toast('Brass key lifted. Press E at the locked door.');
   }
-  if (L.exit && dist(p.x, p.y, L.exit.x, L.exit.y) < 34) {
+  const atExit = L.exits.some((ex) => dist(p.x, p.y, ex.x, ex.y) < 34);
+  if (L.exit && atExit) {
     if (L.hasParcel) completeLevel();
     else if (!L.exitHintT || L.time - L.exitHintT > 3) {
       L.exitHintT = L.time;
@@ -497,11 +815,19 @@ function rating() {
   return { grade: 'C', label: 'Ruckus — the whole yard knows' };
 }
 function completeLevel() {
+  if (screen !== 'play') return;
   const L = level;
-  campaign.detections += L.detections;
-  campaign.time += L.time;
-  campaign.levels++;
-  screen = levelIndex + 1 >= LEVELS.length ? 'campaign' : 'complete';
+  if (runMode === 'campaign') {
+    campaignResults[levelIndex] = {
+      time: L.time,
+      detections: L.detections,
+      pebblesUsed: L.pebblesUsed,
+    };
+    const totals = campaignTotals();
+    screen = (levelIndex + 1 >= LEVELS.length && totals.levels === LEVELS.length) ? 'campaign' : 'complete';
+  } else {
+    screen = 'complete';
+  }
   sfx.win();
   for (let i = 0; i < 60; i++) {
     L.particles.push({
@@ -515,16 +841,47 @@ function completeLevel() {
 // ---------------------------------------------------------------- render
 
 function conePolygon(x, y, dir, range, fov) {
-  // Ray-march the cone so cover genuinely clips what a guard can see.
+  // Ray-march the cone so walls, crates, closed doors and smoke clouds genuinely clip vision.
   const pts = [{ x, y }];
-  const rays = 26;
+  const detail = closeView();
+  const rays = detail ? 128 : 48;
+  const smokes = level ? level.smokes : [];
   for (let i = 0; i <= rays; i++) {
     const a = dir - fov / 2 + (fov * i) / rays;
+    const ca = Math.cos(a), sa = Math.sin(a);
     let d = range;
-    for (let s = 10; s <= range; s += 9) {
-      if (blocksVisionAt(x + Math.cos(a) * s, y + Math.sin(a) * s)) { d = s; break; }
+    for (let s = 10; s <= range; s += 5) {
+      const rx = x + ca * s, ry = y + sa * s;
+      if (blocksVisionAt(rx, ry)) { d = s; break; }
+      if (detail) continue;
+      let inSmoke = false;
+      for (let j = 0; j < smokes.length; j++) {
+        const sm = smokes[j];
+        if (Math.hypot(rx - sm.x, ry - sm.y) < sm.r * 0.78) { inSmoke = true; break; }
+      }
+      if (inSmoke) { d = s; break; }
     }
-    pts.push({ x: x + Math.cos(a) * d, y: y + Math.sin(a) * d });
+    if (detail) {
+      // The 5px steps would show as jagged edges under magnification.
+      // Refine first contact with the same masonry and smoke disks.
+      if (d < range) {
+        let lo = Math.max(0, d - 5);
+        for (let n = 0; n < 5; n++) {
+          const mid = (lo + d) * .5;
+          if (blocksVisionAt(x + ca*mid, y + sa*mid)) d = mid;
+          else lo = mid;
+        }
+      }
+      for (const cloud of smokes) {
+        const dx = cloud.x - x, dy = cloud.y - y;
+        const proj = dx*ca + dy*sa, perp = dx*sa - dy*ca;
+        const delta = (cloud.r*.78)**2 - perp**2;
+        if (delta < 0) continue;
+        const half = Math.sqrt(delta);
+        if (proj + half >= 0) d = Math.min(d, Math.max(0, proj-half));
+      }
+    }
+    pts.push({ x: x + ca * d, y: y + sa * d });
   }
   return pts;
 }
@@ -541,8 +898,8 @@ function drawCone(w, range, fov, meter, alert) {
   ctx.closePath();
   ctx.fillStyle = grad;
   ctx.fill();
-  ctx.strokeStyle = `rgba(${rC},${gC},${bC},0.28)`;
-  ctx.lineWidth = 1.2;
+  ctx.strokeStyle = alert ? 'rgba(255,96,96,0.68)' : `rgba(${rC},${gC},${bC},0.32)`;
+  ctx.lineWidth = alert ? 2.0 : 1.2;
   ctx.stroke();
 }
 
@@ -568,10 +925,11 @@ function drawFloorAndProps() {
     }
   }
   // Rugs / worn paths for warmth in the stone.
+  const rugRow = L.def.rugRow ?? 8;
   ctx.fillStyle = 'rgba(122,52,74,0.30)';
-  ctx.fillRect(TILE * 8, HUD + TILE * 8, TILE * 16, TILE * 1);
+  ctx.fillRect(TILE * 8, HUD + TILE * rugRow, TILE * 16, TILE * 1);
   ctx.strokeStyle = 'rgba(255,205,140,0.22)';
-  ctx.strokeRect(TILE * 8 + 4, HUD + TILE * 8 + 4, TILE * 16 - 8, TILE - 8);
+  ctx.strokeRect(TILE * 8 + 4, HUD + TILE * rugRow + 4, TILE * 16 - 8, TILE - 8);
 
   for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) {
     const ch = L.grid[y][x];
@@ -668,6 +1026,19 @@ function drawDoor(px, py) {
   ctx.fillStyle = 'rgba(255,233,168,0.9)';
   ctx.font = 'bold 9px Georgia, serif'; ctx.textAlign = 'center';
   ctx.fillText('LOCKED', px + 20, py + 37);
+  if (screen === 'play' && dist(level.player.x, level.player.y, px + 20, py + 20) < 86) {
+    const label = level.hasKey ? 'Press E to unlock' : 'Need brass key';
+    ctx.font = 'bold 12px Georgia, serif';
+    const tw = ctx.measureText(label).width + 18;
+    const bx = clamp(px + 20 - tw / 2, 8, W - tw - 8);
+    const by = py - 24;
+    ctx.fillStyle = 'rgba(8,12,30,0.88)';
+    ctx.beginPath(); ctx.roundRect(bx, by, tw, 20, 6); ctx.fill();
+    ctx.strokeStyle = level.hasKey ? 'rgba(255,222,120,0.8)' : 'rgba(160,180,255,0.45)';
+    ctx.lineWidth = 1.2; ctx.stroke();
+    ctx.fillStyle = level.hasKey ? '#ffe9a8' : '#c7d4ff';
+    ctx.fillText(label, bx + tw / 2, by + 14);
+  }
 }
 function drawLamp(x, y, phase) {
   const flicker = 0.9 + Math.sin(elapsed * 7 + phase) * 0.06 + Math.sin(elapsed * 13 + phase * 2) * 0.04;
@@ -714,7 +1085,8 @@ function drawExit() {
   ctx.beginPath(); ctx.arc(x + 4, y - 55, 7.5, 0, 6.29); ctx.fill();
   ctx.font = 'bold 13px Georgia, serif'; ctx.textAlign = 'right';
   ctx.fillStyle = ready ? '#c8ffd8' : '#aebfff';
-  ctx.fillText(ready ? 'MOON GATE — GO!' : 'MOON GATE', W - 12, y + 58);
+  const labelY = y + 58 > H - 14 ? y - 62 : y + 58;
+  ctx.fillText(ready ? 'MOON GATE — GO!' : 'MOON GATE', W - 12, labelY);
 }
 function drawParcel(x, y) {
   const bob = Math.sin(elapsed * 3) * 3;
@@ -762,17 +1134,26 @@ function drawCourier(p) {
   if (hidden) ctx.globalAlpha = 0.55;
   const crouch = p.sneak ? 0.86 : 1;
   ctx.scale(1, crouch);
+  // Subtle cyan rim aura so the courier reads crisply even inside crimson cones.
+  if (!hidden) {
+    const rimGlow = ctx.createRadialGradient(0, 0, 10, 0, 0, 26);
+    rimGlow.addColorStop(0, 'rgba(120,245,255,0.28)');
+    rimGlow.addColorStop(1, 'rgba(120,245,255,0)');
+    ctx.fillStyle = rimGlow;
+    ctx.beginPath(); ctx.arc(0, 0, 26, 0, 6.29); ctx.fill();
+  }
   // Teal cloak, seen from above, hem swaying as she moves.
   const sway = p.moving ? Math.sin(elapsed * (p.sneak ? 7 : 11)) * 2.2 : 0;
   const cloak = ctx.createRadialGradient(-4, -6, 3, 0, 0, 19);
-  cloak.addColorStop(0, '#2fa8a0'); cloak.addColorStop(1, '#14524e');
+  cloak.addColorStop(0, '#36c2b8'); cloak.addColorStop(1, '#14524e');
   ctx.fillStyle = cloak;
   ctx.beginPath();
   ctx.moveTo(Math.cos(p.dir) * 15, Math.sin(p.dir) * 15);
   ctx.quadraticCurveTo(Math.cos(p.dir + 2.2) * 16 + sway, Math.sin(p.dir + 2.2) * 16, Math.cos(p.dir + Math.PI) * 17, Math.sin(p.dir + Math.PI) * 17);
   ctx.quadraticCurveTo(Math.cos(p.dir - 2.2) * 16 - sway, Math.sin(p.dir - 2.2) * 16, Math.cos(p.dir) * 15, Math.sin(p.dir) * 15);
   ctx.fill();
-  ctx.strokeStyle = 'rgba(6,40,38,0.8)'; ctx.lineWidth = 1.6; ctx.stroke();
+  ctx.strokeStyle = hidden ? 'rgba(110,235,240,0.45)' : 'rgba(126,249,255,0.92)';
+  ctx.lineWidth = 2.2; ctx.stroke();
   // Hood + face shadow + amber scarf trailing behind.
   ctx.strokeStyle = '#f2a541'; ctx.lineWidth = 4.5; ctx.lineCap = 'round';
   ctx.beginPath();
@@ -788,10 +1169,11 @@ function drawCourier(p) {
   ctx.fillStyle = '#123f3c';
   ctx.beginPath(); ctx.arc(Math.cos(p.dir) * 6.4, Math.sin(p.dir) * 6.4, 5.8, p.dir + 2.2, p.dir + 4.1); ctx.fill();
   if (level.hasParcel) {
-    ctx.fillStyle = '#b07a45';
-    ctx.fillRect(-7, -4, 14, 11);
-    ctx.strokeStyle = '#e8c87a'; ctx.lineWidth = 2;
-    ctx.beginPath(); ctx.moveTo(0, -4); ctx.lineTo(0, 7); ctx.stroke();
+    ctx.fillStyle = '#c98d54';
+    ctx.fillRect(-8, -5, 16, 12);
+    ctx.strokeStyle = '#ffe28a'; ctx.lineWidth = 2.2;
+    ctx.strokeRect(-8, -5, 16, 12);
+    ctx.beginPath(); ctx.moveTo(0, -5); ctx.lineTo(0, 7); ctx.stroke();
   }
   ctx.restore();
   if (p.sneak && screen === 'play') {
@@ -896,13 +1278,54 @@ function drawParticles() {
       ctx.globalAlpha = 1;
     }
   }
+  for (const rp of level.ripples) {
+    const a = clamp(rp.life / rp.maxLife, 0, 1);
+    ctx.save();
+    ctx.strokeStyle = `rgba(255,222,135,${a * 0.85})`;
+    ctx.lineWidth = 2.4;
+    ctx.setLineDash([7, 5]);
+    ctx.beginPath(); ctx.arc(rp.x, rp.y, rp.r, 0, 6.29); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.strokeStyle = `rgba(255,238,185,${a * 0.42})`;
+    ctx.lineWidth = 1.3;
+    ctx.beginPath(); ctx.arc(rp.x, rp.y, rp.r * 0.62, 0, 6.29); ctx.stroke();
+    ctx.restore();
+  }
   for (const s of level.smokes) {
-    const g = ctx.createRadialGradient(s.x, s.y, 6, s.x, s.y, s.r);
-    g.addColorStop(0, 'rgba(212,224,250,0.62)');
-    g.addColorStop(0.7, 'rgba(205,218,245,0.34)');
-    g.addColorStop(1, 'rgba(205,218,245,0)');
+    const g = ctx.createRadialGradient(s.x, s.y, 4, s.x, s.y, s.r);
+    g.addColorStop(0, 'rgba(222,235,255,0.78)');
+    g.addColorStop(0.55, 'rgba(196,216,248,0.48)');
+    g.addColorStop(0.85, 'rgba(182,206,245,0.16)');
+    g.addColorStop(1, 'rgba(180,204,245,0)');
     ctx.fillStyle = g;
     ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, 6.29); ctx.fill();
+    // Organic layered soft-gradient puffs so smoke reads as lush mist (not hard circles).
+    const puffs = [
+      [-0.36, -0.22, 0.56, 0.34],
+      [0.34, -0.28, 0.52, 0.30],
+      [-0.24, 0.32, 0.54, 0.30],
+      [0.38, 0.24, 0.48, 0.28],
+      [0.04, -0.38, 0.46, 0.26],
+      [-0.06, 0.10, 0.62, 0.28],
+    ];
+    for (let i = 0; i < puffs.length; i++) {
+      const [ox, oy, rad, alpha] = puffs[i];
+      const wobble = Math.sin(elapsed * 0.9 + i * 1.7) * 3.5;
+      const px = s.x + ox * s.r + wobble;
+      const py = s.y + oy * s.r + Math.cos(elapsed * 0.8 + i * 2.1) * 3.0;
+      const pr = s.r * rad;
+      const pg = ctx.createRadialGradient(px, py, 2, px, py, pr);
+      pg.addColorStop(0, `rgba(232,242,255,${alpha})`);
+      pg.addColorStop(0.65, `rgba(204,222,250,${alpha * 0.45})`);
+      pg.addColorStop(1, 'rgba(190,212,248,0)');
+      ctx.fillStyle = pg;
+      ctx.beginPath(); ctx.arc(px, py, pr, 0, 6.29); ctx.fill();
+    }
+    ctx.strokeStyle = 'rgba(200,228,255,0.36)';
+    ctx.lineWidth = 1.4;
+    ctx.setLineDash([7, 7]);
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.r * 0.82, 0, 6.29); ctx.stroke();
+    ctx.setLineDash([]);
   }
   for (const f of level.pebbleFlights) {
     const t = clamp(f.t, 0, 1);
@@ -937,7 +1360,8 @@ function drawHUD() {
   ctx.font = '15.5px Georgia, serif';
   const objective = !L.hasParcel
     ? (L.key && !L.hasKey && !L.doorOpen ? 'Objective: lift the brass key, open the vault, steal the parcel'
-      : 'Objective: steal the parcel')
+      : (L.key && L.hasKey && !L.doorOpen ? 'Objective: unlock the vault door (E) and steal the parcel'
+        : 'Objective: steal the parcel'))
     : 'Objective: reach the moon gate unseen';
   ctx.fillText(objective, 22, 58);
 
@@ -977,12 +1401,13 @@ function drawHUD() {
 }
 
 function drawAim() {
-  if (screen !== 'play' || level.pebbles <= 0) return;
+  if (screen !== 'play' || shotMode === 'cover' || level.pebbles <= 0) return;
   const p = level.player;
-  const d = dist(p.x, p.y, mouse.x, mouse.y);
-  if (d < 40 || mouse.y < HUD) return;
+  const target = aimTarget(mouse);
+  const d = dist(p.x, p.y, target.x, target.y);
+  if (d < 40 || target.y < HUD) return;
   const t = Math.min(1, 330 / d);
-  const gx = p.x + (mouse.x - p.x) * t, gy = p.y + (mouse.y - p.y) * t;
+  const gx = p.x + (target.x - p.x) * t, gy = p.y + (target.y - p.y) * t;
   ctx.strokeStyle = 'rgba(255,233,176,0.55)';
   ctx.setLineDash([4, 7]); ctx.lineWidth = 1.6;
   ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(gx, gy); ctx.stroke();
@@ -994,6 +1419,10 @@ function drawAim() {
 }
 
 function drawWorld() {
+  if (closeView()) {
+    drawCloseView({ctx, L:level, W, H, HUD, TILE, elapsed, hash, conePolygon, tileAt, fmtTime, drawAim, drawDoor, drawParcel, drawKey, drawCamera, drawHUD, isMuted});
+    return;
+  }
   ctx.save();
   if (level.shake > 0) {
     ctx.translate((Math.random() - 0.5) * level.shake * 16, (Math.random() - 0.5) * level.shake * 16);
@@ -1101,12 +1530,12 @@ function drawTitle() {
   centerText('A tiny stealth game of lantern guards, watch-crystals, hedges and thrown pebbles.', 282, '17px Georgia, serif', '#93a5d8');
 
   if (showHelp) {
-    const p = panel(760, 400);
-    centerText('How to vanish', p.y + 58, 'bold 32px Georgia, serif', '#f2d492');
+    const p = panel(780, 470);
+    centerText('How to vanish', p.y + 54, 'bold 32px Georgia, serif', '#f2d492');
     const lines = [
       'WASD / arrows — move        Shift — sneak (slow, quiet, harder to spot)',
-      'Mouse — aim        Click — throw a pebble to lure guards away',
-      'F / right-click — smoke bomb        E — unlock a door        R — restart',
+      'Mouse — aim        Left-click — throw a pebble to lure guards away',
+      'F / Right-click — smoke bomb        E — unlock door        R — restart',
       '',
       'Yellow cones are eyes. Cover, crates and hedges break line of sight;',
       'lantern light exposes you, darkness and smoke hide you.',
@@ -1114,8 +1543,8 @@ function drawTitle() {
       'Steal the parcel in each of the three districts, then slip out',
       'the moon gate. Fewer detections earn a ghostlier grade.',
     ];
-    lines.forEach((line, i) => centerText(line, p.y + 112 + i * 30, '17.5px Georgia, serif', '#dfe7ff'));
-    button(W / 2 - 110, p.y + 330, 220, 48, 'Back', () => { showHelp = false; });
+    lines.forEach((line, i) => centerText(line, p.y + 104 + i * 29, '17.5px Georgia, serif', '#dfe7ff'));
+    button(W / 2 - 110, p.y + 392, 220, 48, 'Back', () => { showHelp = false; });
     return;
   }
   button(W / 2 - 150, 330, 300, 58, 'Begin the night  ▶', startCampaign, true);
@@ -1124,7 +1553,13 @@ function drawTitle() {
   ['I · Lantern Yard', 'II · Warehouse', 'III · Moon Gate'].forEach((label, i) => {
     button(W / 2 - 330 + i * 228, 512, 212, 46, label, () => startLevel(i, true));
   });
-  centerText('Keyboard + mouse · sound on for lantern-light footsteps · M mutes', 606, '15px Georgia, serif', '#7d90c4');
+  const hint = 'Keyboard + mouse · sound on for lantern-light footsteps · M mutes';
+  ctx.font = '15px Georgia, serif';
+  const hw = ctx.measureText(hint).width + 34;
+  ctx.fillStyle = 'rgba(7,11,26,0.82)';
+  ctx.beginPath(); ctx.roundRect(W / 2 - hw / 2, 586, hw, 30, 15); ctx.fill();
+  ctx.strokeStyle = 'rgba(160,180,255,0.28)'; ctx.lineWidth = 1; ctx.stroke();
+  centerText(hint, 606, '15px Georgia, serif', '#a9bce8');
 }
 
 function drawIntro() {
@@ -1154,59 +1589,110 @@ function statsLines() {
 function drawComplete() {
   drawWorld();
   const { r, lines } = statsLines();
-  const p = panel(680, 360);
-  centerText('THROUGH THE MOON GATE', p.y + 66, 'bold 36px Georgia, serif', '#c8ffd8');
-  centerText(r.grade, p.y + 168, 'bold 96px Georgia, serif', '#f2c94c');
-  centerText(r.label, p.y + 208, 'italic 20px Georgia, serif', '#dfe7ff');
-  lines.forEach((line, i) => centerText(line, p.y + 246 + i * 28, '16.5px Georgia, serif', '#93a5d8'));
-  button(W / 2 - 260, p.y + 282, 240, 52, 'Next district  ▶', nextLevel, true);
-  button(W / 2 + 20, p.y + 282, 240, 52, 'Replay for S', restartLevel);
+  const p = panel(680, 380);
+  centerText('THROUGH THE MOON GATE', p.y + 62, 'bold 36px Georgia, serif', '#c8ffd8');
+  centerText(level.def.name, p.y + 94, '16px Georgia, serif', '#93a5d8');
+  centerText(r.grade, p.y + 190, 'bold 96px Georgia, serif', '#f2c94c');
+  centerText(r.label, p.y + 230, 'italic 20px Georgia, serif', '#dfe7ff');
+  lines.forEach((line, i) => centerText(line, p.y + 266 + i * 28, '16.5px Georgia, serif', '#93a5d8'));
+  const singleLast = runMode === 'single' && levelIndex + 1 >= LEVELS.length;
+  if (singleLast) {
+    button(W / 2 - 260, p.y + 302, 240, 52, 'Back to title', () => { showHelp = false; screen = 'title'; }, true);
+    button(W / 2 + 20, p.y + 302, 240, 52, 'Replay for S', restartLevel);
+  } else {
+    button(W / 2 - 260, p.y + 302, 240, 52, 'Next district  ▶', nextLevel, true);
+    button(W / 2 + 20, p.y + 302, 240, 52, 'Replay for S', restartLevel);
+  }
 }
 function drawCampaign() {
   if (level) drawWorld();
+  const totals = campaignTotals();
   const p = panel(720, 400);
   centerText('THE NIGHT IS YOURS', p.y + 70, 'bold 42px Georgia, serif', '#f7ead0');
   centerText('Three parcels delivered, and the lanterns never learned your name.', p.y + 118, '18px Georgia, serif', '#dfe7ff');
-  const grade = campaign.detections === 0 ? 'S' : campaign.detections <= 4 ? 'A' : campaign.detections <= 10 ? 'B' : 'C';
+  const grade = totals.detections === 0 ? 'S' : totals.detections <= 4 ? 'A' : totals.detections <= 10 ? 'B' : 'C';
   centerText(grade, p.y + 228, 'bold 100px Georgia, serif', '#f2c94c');
-  centerText(`Total time ${fmtTime(campaign.time)} · Total detections ${campaign.detections} · Districts ${campaign.levels}/${LEVELS.length}`, p.y + 272, '17px Georgia, serif', '#93a5d8');
+  centerText(`Total time ${fmtTime(totals.time)} · Total detections ${totals.detections} · Districts ${totals.levels}/${LEVELS.length}`, p.y + 272, '17px Georgia, serif', '#93a5d8');
   button(W / 2 - 140, p.y + 306, 280, 54, 'Back to title', () => { screen = 'title'; }, true);
 }
 
-// Screenshot staging: ?shot=cover|alert|title|complete renders a real,
+// Screenshot staging: ?shot=cover|lure|escape|complete|title|help renders a real,
 // deterministic moment of the game for the entry's screenshots.
 function stageShot(name) {
   shotMode = name;
-  if (name === 'title') { screen = 'title'; elapsed = 1.4; return; }
+  if (name === 'title') { screen = 'title'; showHelp = false; elapsed = 1.4; return; }
+  if (name === 'help') { screen = 'title'; showHelp = true; elapsed = 1.4; return; }
   if (name === 'cover') {
-    loadLevel(0); screen = 'play'; elapsed = 2.2;
+    // District III, after the pickup. Frame the east patrol and the ready gate.
+    loadLevel(2); screen = 'play'; elapsed = 3.0;
+    Object.assign(level.player,{x:1147,y:683,dir:0,moving:true,speed:196});
+    level.hasParcel = level.parcel.taken = true;
+    level.hasKey = level.key.taken = level.doorOpen = true;
+    const east = level.guards[5];
+    const smokeAge = (level.player.x - 1092) / level.player.speed;
+    Object.assign(east,{x:972, y:655, dir:0.2292, state:'alert', meter:1 - .05 * smokeAge,
+      lastSeen:{x:1092,y:683}, loseT:smokeAge, rerouted:true, patrol:east.parcelPatrol, wp:0});
+    level.cameras[2].dir = 2.35;
+    level.smokes.push({x:1092,y:683,r:30+130*smokeAge,life:4.2-smokeAge});
+    level.seen = east.meter; level.time = 96; level.detections = 1;
+    level.pebblesUsed = 1; level.pebbles = level.def.pebbles - 1;
+    level.smoke = level.def.smoke - 1;
+    mouse.x = 0; mouse.y = 0;
+    level.particles.forEach((pt,i) => { pt.x = hash(i,37)*W; pt.y = HUD + hash(i,38)*(H-HUD); pt.phase = 6.28*hash(i,39); });
+  } else if (name === 'lure') {
+    // Shot 2: Thrown pebble sound ripples lure guard (?) while courier slips past cover.
+    loadLevel(0); screen = 'play'; elapsed = 2.4;
     const p = level.player;
-    const c = tileCenter(13, 8); p.x = c.x; p.y = c.y; p.dir = -0.5; p.sneak = true; p.moving = true;
+    const c = tileCenter(11, 8); p.x = c.x; p.y = c.y + 4; p.dir = 0.05; p.sneak = true; p.moving = true;
+    const lurePt = tileCenter(21, 5);
+    level.ripples.push(
+      { x: lurePt.x, y: lurePt.y, r: 78, maxR: 155, life: 0.55, maxLife: 0.95 },
+      { x: lurePt.x, y: lurePt.y, r: 42, maxR: 105, life: 0.48, maxLife: 0.72 },
+    );
+    for (let i = 0; i < 12; i++) {
+      const a = (i / 12) * Math.PI * 2;
+      level.particles.push({
+        kind: 'spark', x: lurePt.x + Math.cos(a) * 18, y: lurePt.y + Math.sin(a) * 18,
+        vx: 0, vy: 0, life: 0.9, phase: 0, color: '#ffd98a',
+      });
+    }
     level.guards[0].x = tileCenter(16, 5).x; level.guards[0].y = tileCenter(16, 5).y;
-    level.guards[0].dir = 2.55; level.guards[0].meter = 0.42; level.guards[0].state = 'investigate';
-    level.guards[1].x = tileCenter(21, 8).x; level.guards[1].y = tileCenter(21, 8).y; level.guards[1].dir = Math.PI;
-    level.guards[2].x = tileCenter(12, 15).x; level.guards[2].y = tileCenter(12, 15).y; level.guards[2].dir = 0.15;
-    mouse.x = tileCenter(18, 6).x; mouse.y = tileCenter(18, 6).y;
-    level.seen = 0.42; level.time = 47;
-    toast('Stay out of the lantern light…');
-  } else if (name === 'alert') {
-    loadLevel(2); screen = 'play'; elapsed = 3.1;
+    level.guards[0].dir = 0.02; level.guards[0].state = 'investigate'; level.guards[0].meter = 0.52;
+    level.guards[1].x = tileCenter(23, 8).x; level.guards[1].y = tileCenter(23, 8).y;
+    level.guards[1].dir = -1.8; level.guards[1].state = 'investigate'; level.guards[1].meter = 0.38;
+    level.guards[2].x = tileCenter(14, 15).x; level.guards[2].y = tileCenter(14, 15).y; level.guards[2].dir = 0.1;
+    level.seen = 0.52; level.time = 38; level.detections = 0;
+    level.pebblesUsed = 1; level.pebbles = level.def.pebbles - 1;
+    mouse.x = 0; mouse.y = 0;
+  } else if (name === 'escape') {
+    // Shot 3: Parcel secured in District III — rerouted guard watches lamplit east shortcut,
+    // shadowed hedge detour winds through courtyard & south to the glowing south-east moon gate.
+    loadLevel(2); screen = 'play'; elapsed = 2.8;
     const p = level.player;
-    const c = tileCenter(16, 9); p.x = c.x; p.y = c.y; p.dir = 0.2; p.moving = true;
-    level.hasParcel = true; level.parcel.taken = true; level.hasKey = true; level.doorOpen = true;
-    level.guards[2].x = tileCenter(12, 9).x; level.guards[2].y = tileCenter(12, 9).y;
-    level.guards[2].dir = 0; level.guards[2].state = 'alert'; level.guards[2].meter = 1;
-    level.guards[0].x = tileCenter(11, 3).x; level.guards[0].y = tileCenter(11, 3).y; level.guards[0].dir = 1.35; level.guards[0].meter = 0.55;
-    level.guards[3].x = tileCenter(19, 13).x; level.guards[3].y = tileCenter(19, 13).y; level.guards[3].dir = -1.5;
-    level.cameras[1].meter = 0.7;
-    level.smokes.push({ x: tileCenter(14, 10).x, y: tileCenter(14, 10).y, r: 88, life: 4 });
-    level.seen = 1; level.time = 96; level.detections = 1; level.pebbles = 4; level.smoke = 2;
-    toast('Spotted! Break line of sight — or use smoke (F)');
+    const c = tileCenter(19, 9); p.x = c.x + 12; p.y = c.y; p.dir = 2.45; p.sneak = true; p.moving = true;
+    level.hasParcel = true; level.parcel.taken = true;
+    level.hasKey = true; level.key.taken = true; level.doorOpen = true;
+    // Rerouted guard visibly patrolling the lamplit east shortcut.
+    level.guards[5].x = tileCenter(28, 11).x; level.guards[5].y = tileCenter(28, 11).y;
+    level.guards[5].dir = -1.78; level.guards[5].state = 'investigate'; level.guards[5].meter = 0.42; level.guards[5].rerouted = true;
+    level.guards[2].x = tileCenter(11, 9).x; level.guards[2].y = tileCenter(11, 9).y; level.guards[2].dir = Math.PI;
+    level.guards[3].x = tileCenter(13, 15).x; level.guards[3].y = tileCenter(13, 15).y; level.guards[3].dir = 0.05;
+    level.guards[1].x = tileCenter(25, 4).x; level.guards[1].y = tileCenter(25, 4).y; level.guards[1].dir = 1.65;
+    level.cameras[2].dir = 1.02;
+    level.seen = 0.42; level.time = 74; level.detections = 0;
+    level.pebblesUsed = 2; level.pebbles = level.def.pebbles - 2;
+    level.smoke = level.def.smoke - 1;
+    mouse.x = 0; mouse.y = 0;
   } else if (name === 'complete') {
+    // Shot 4: S-rank Ghost settlement with fully consistent key, parcel, and pebble counts.
     loadLevel(1); screen = 'complete'; elapsed = 2.6;
-    level.hasParcel = true; level.parcel.taken = true; level.doorOpen = true; level.hasKey = true;
+    level.hasParcel = true; level.parcel.taken = true;
+    level.hasKey = true; level.key.taken = true; level.doorOpen = true;
     level.player.x = level.exit.x - 60; level.player.y = level.exit.y; level.player.dir = 0;
-    level.time = 83; level.detections = 0; level.pebblesUsed = 2; level.seen = 0;
+    level.time = 83; level.detections = 0;
+    level.pebblesUsed = 2; level.pebbles = level.def.pebbles - 2;
+    level.smoke = level.def.smoke;
+    level.seen = 0;
     for (let i = 0; i < 40; i++) {
       level.particles.push({
         kind: 'spark', x: level.exit.x + (hash(i, 91) - 0.5) * 190, y: level.exit.y - hash(i, 93) * 170,
@@ -1232,13 +1718,29 @@ function frame(now) {
   const dt = Math.min(0.05, (now - last) / 1000);
   last = now;
   if (!shotMode) update(dt);
-  else { elapsed += dt * 0.25; if (level && level.toastT > 0) level.toastT = 2; }
+  else if (shotMode !== 'cover') { elapsed += dt * 0.25; if (level && level.toastT > 0) level.toastT = 2; }
   draw();
-  requestAnimationFrame(frame);
+  if (shotMode !== 'cover') requestAnimationFrame(frame);
 }
 
 const shot = new URLSearchParams(location.search).get('shot');
 if (shot) stageShot(shot);
 else { loadLevel(0); screen = 'title'; }
-window.__moonlit = { get screen() { return screen; }, get level() { return level; }, startLevel, restartLevel };
+window.__moonlit = {
+  get screen() { return screen; },
+  get level() { return level; },
+  get levelIndex() { return levelIndex; },
+  get runMode() { return runMode; },
+  get campaignResults() { return campaignResults; },
+  get showHelp() { return showHelp; },
+  set showHelp(v) { showHelp = Boolean(v); },
+  campaignTotals,
+  startCampaign,
+  startLevel,
+  restartLevel,
+  nextLevel,
+  update,
+  draw,
+  findTilePath: (sx, sy, gx, gy) => findTilePath(level, sx, sy, gx, gy),
+};
 requestAnimationFrame(frame);

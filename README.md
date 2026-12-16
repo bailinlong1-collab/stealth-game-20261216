@@ -13,7 +13,7 @@ step, no network requests, no dependencies. You are the Moonlit Courier: slip
 past lantern guards and rotating watch-crystals through three night districts,
 steal the parcel in each, and escape through the moon gate unseen.
 
-![Sneaking through the Lantern Yard, one curious guard away from trouble](screenshots/1-cover.jpg)
+![Spotted in the Moon Gate district — crimson chase and billowing smoke](screenshots/1-cover.jpg)
 
 ## Play
 
@@ -28,8 +28,11 @@ Or from the repository root: `node serve.ts` (Node 22).
 
 **Keyboard:** `WASD` / arrows move · `Shift` sneak (slow, quiet, harder to spot) ·
 `F` smoke bomb · `E` unlock door · `R` restart · `Esc` title · `M` mute.
-**Mouse:** aim with the dotted line, **click** to throw a pebble and lure guards
-away; right-click drops smoke. Menus are clickable; `1`–`3` jump to a district.
+Hold **V** during play for the close tracking camera. Release it to see the full map.
+The cover uses this camera to frame a staged smoke escape in the third district.
+
+**Mouse:** aim with the dotted line, **left-click** to throw a pebble and lure guards
+away; **right-click** drops smoke without consuming a pebble. Menus are clickable; `1`–`3` jump to a district.
 
 ## The stealth
 
@@ -50,17 +53,19 @@ away; right-click drops smoke. Menus are clickable; `1`–`3` jump to a district
 - **Procedural sound** — a breathing night pad, footsteps, pebble clinks,
   suspicion and alert stings, all synthesised with WebAudio. No audio files.
 
-![Spotted in the Moon Gate district — smoke is your friend](screenshots/2-alert.jpg)
+![Pebble distraction lures a curious guard away while the courier slips past](screenshots/2-lure.jpg)
+
+![Parcel secured — brave the lamplit east lane or detour through the hedges to the moon gate](screenshots/3-escape.jpg)
 
 ## Layout
 
 - `game/index.html` — page shell; `game/src/main.js` — engine, AI and rendering;
   `game/src/levels.js` — the three hand-built districts; `game/src/audio.js` —
-  procedural WebAudio.
+  procedural WebAudio. The optional tracking view is in `game/src/close-view.js`.
 - `main.ts` — delivery entrypoint: stages `game/` + `screenshots/` and writes
   `dossier.json` with the vendored make.fun library (`vendor/makefun-game.ts`,
   copied unchanged from the competition kit).
-- `screenshots/` — real renders of the game (`?shot=cover|alert|complete|title`
+- `screenshots/` — real renders of the game (`?shot=cover|lure|escape|complete|title`
   stages each moment deterministically; see `shots.json`).
 
 MIT licensed. Built for the make.fun stealth-game bounty.
