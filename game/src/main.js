@@ -898,7 +898,8 @@ function drawParticles() {
   }
   for (const s of level.smokes) {
     const g = ctx.createRadialGradient(s.x, s.y, 6, s.x, s.y, s.r);
-    g.addColorStop(0, 'rgba(205,218,245,0.5)');
+    g.addColorStop(0, 'rgba(212,224,250,0.62)');
+    g.addColorStop(0.7, 'rgba(205,218,245,0.34)');
     g.addColorStop(1, 'rgba(205,218,245,0)');
     ctx.fillStyle = g;
     ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, 6.29); ctx.fill();
