@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Moonlit Courier — a tiny stealth game</title>
+<meta name="description" content="Slip past lantern guards, steal the parcel, and vanish into the night. A complete top-down stealth game in plain static files.">
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: #070b18; }
+  body {
+    min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    font-family: Georgia, 'Times New Roman', serif; color: #dfe7ff; padding: 14px;
+    background:
+      radial-gradient(1100px 520px at 78% -10%, rgba(255, 214, 140, .14), transparent 60%),
+      radial-gradient(900px 600px at 12% 110%, rgba(64, 92, 180, .22), transparent 60%),
+      #070b18;
+  }
+  #frame {
+    position: relative; width: min(1280px, 100%); aspect-ratio: 1280 / 800;
+    border-radius: 14px; overflow: hidden;
+    box-shadow: 0 30px 80px rgba(0,0,0,.65), 0 0 0 1px rgba(160,180,255,.18), 0 0 90px rgba(70,100,220,.18);
+    background: #0b1226;
+  }
+  canvas { display: block; width: 100%; height: 100%; cursor: crosshair; }
+  #caption {
+    width: min(1280px, 100%); display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+    padding: 10px 4px 0; font-size: 14px; color: #93a5d8; letter-spacing: .02em;
+  }
+  #caption b { color: #f2d492; font-weight: 600; }
+  kbd {
+    font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; color: #e8eeff;
+    background: #16204a; border: 1px solid #31438a; border-bottom-width: 2px; border-radius: 5px; padding: 1px 6px;
+  }
+</style>
+</head>
+<body>
+  <div id="frame"><canvas id="game" width="1280" height="800" aria-label="Moonlit Courier stealth game"></canvas></div>
+  <div id="caption">
+    <span><b>Moonlit Courier</b> — steal the parcel, reach the gate unseen.</span>
+    <span><kbd>WASD</kbd> move · <kbd>Shift</kbd> sneak · <kbd>Mouse</kbd> aim · <kbd>Click</kbd> throw pebble · <kbd>F</kbd> smoke · <kbd>E</kbd> use · <kbd>R</kbd> restart · <kbd>M</kbd> mute</span>
+  </div>
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>
