@@ -6,7 +6,6 @@
 
 import { LEVELS, TILE, COLS, ROWS } from './levels.js';
 import { initAudio, toggleMute, isMuted, sfx } from './audio.js';
-
 import { drawCloseView, closeCamera } from './close-view.js';
 
 const W = 1280, H = 800, HUD = 80;
@@ -37,26 +36,28 @@ let levelIndex = 0;
 let level = null;               // runtime level state
 let showHelp = false;
 let shotMode = null;
-// Hold V for the close tracking camera. The normal tactical view is unchanged.
-const closeView = () => shotMode === 'cover' || (!shotMode && screen === 'play' && keys.has('v'));
-
 let elapsed = 0;                // global clock for animation
-let runMode = 'campaign';       // campaign | single
-let campaignResults = [];       // indexed by levelIndex: { time, detections, pebblesUsed }
+// Campaign bookkeeping is per-district so replaying a district overwrites
+// that district's result instead of double-counting it (the old 4/3 bug).
+let runMode = 'campaign';       // 'campaign' | 'single'
+let results = [];               // results[levelIndex] = {time, detections, pebblesUsed}
 let buttons = [];
 
+// Holding V swaps the tactical map for a close tracking camera; the cover
+// screenshot is staged through that same camera.
+const closeViewOn = () =>
+  shotMode === 'cover' || (!shotMode && screen === 'play' && keys.has('v'));
+
 function campaignTotals() {
-  let detections = 0, time = 0, levels = 0, pebblesUsed = 0;
-  for (let i = 0; i < LEVELS.length; i++) {
-    const r = campaignResults[i];
-    if (r) {
-      detections += r.detections;
-      time += r.time;
-      pebblesUsed += r.pebblesUsed;
-      levels++;
-    }
+  const t = { detections: 0, time: 0, levels: 0, pebblesUsed: 0 };
+  for (const r of results) {
+    if (!r) continue;
+    t.detections += r.detections;
+    t.time += r.time;
+    t.pebblesUsed += r.pebblesUsed;
+    t.levels += 1;
   }
-  return { detections, time, levels, pebblesUsed };
+  return t;
 }
 
 const keys = new Set();
@@ -71,7 +72,9 @@ addEventListener('keydown', (e) => {
   if (k === 'm') { toggleMute(); toast(isMuted() ? 'Sound off' : 'Sound on'); }
   if (screen === 'title') {
     if (showHelp) {
-      if (k === 'escape' || k === 'enter' || k === ' ' || k === 'h') { showHelp = false; sfx.ui(); }
+      // While help is open it swallows keys, so Enter cannot start a run
+      // from underneath the panel.
+      if (['escape', 'enter', ' ', 'h'].includes(k)) { showHelp = false; sfx.ui(); }
       return;
     }
     if (k === 'enter' || k === ' ') startCampaign();
@@ -97,24 +100,28 @@ addEventListener('keydown', (e) => {
   }
 });
 addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
-addEventListener('blur', () => { keys.clear(); mouse.down = false; });
-document.addEventListener('visibilitychange', () => { if (document.hidden) { keys.clear(); mouse.down = false; } });
+// Losing focus must not leave movement keys stuck down.
+const clearInput = () => { keys.clear(); mouse.down = false; };
+addEventListener('blur', clearInput);
+document.addEventListener('visibilitychange', () => { if (document.hidden) clearInput(); });
 
 function canvasPos(e) {
   const r = canvas.getBoundingClientRect();
-  const x = (e.clientX - r.left) * (W / r.width), y = (e.clientY - r.top) * (H / r.height);
-  return { x, y };
+  return { x: (e.clientX - r.left) * (W / r.width), y: (e.clientY - r.top) * (H / r.height) };
 }
-// Keep screen-space pointer coordinates across camera switches and movement.
-function aimTarget({x, y}) {
-  if (!closeView() || y < HUD) return { x, y };
+// Pointer positions are screen-space; when the close camera is up they must
+// be unprojected into world space before aiming a pebble.
+function aimTarget(p) {
+  if (!closeViewOn() || p.y < HUD || !level) return p;
   const cam = closeCamera(level.player, W, H, HUD);
-  return { x: cam.x + x / cam.z, y: cam.y + (y - HUD) / cam.z };
+  return { x: cam.x + p.x / cam.z, y: cam.y + (p.y - HUD) / cam.z };
 }
 canvas.addEventListener('mousemove', (e) => { const p = canvasPos(e); mouse.x = p.x; mouse.y = p.y; });
 canvas.addEventListener('mousedown', (e) => {
   initAudio();
   const p = canvasPos(e); mouse.x = p.x; mouse.y = p.y;
+  // Only the left button throws / clicks. Right-click is smoke (below) and
+  // must never also spend a pebble.
   if (e.button !== 0) return;
   mouse.down = true;
   for (const b of buttons) {
@@ -122,8 +129,8 @@ canvas.addEventListener('mousedown', (e) => {
   }
   if (screen === 'play') {
     if (p.y >= HUD) {
-      const target = aimTarget(p);
-      throwPebble(target.x, target.y);
+      const t = aimTarget(p);
+      throwPebble(t.x, t.y);
     }
   } else if (screen === 'intro') { screen = 'play'; sfx.ui(); }
 });
@@ -136,92 +143,117 @@ canvas.addEventListener('contextmenu', (e) => {
 
 // ---------------------------------------------------------------- levels
 
-function worldToTile(px, py) {
+// --- grid navigation -------------------------------------------------------
+// Guards used to walk in straight lines and wedge on corners (one patrol
+// waypoint even sat inside a wall). They now route over the tile grid:
+// BFS gives a tile path, steering follows it with line-of-sight shortcuts.
+
+function tileOf(px, py) {
   return {
     tx: clamp(Math.floor(px / TILE), 0, COLS - 1),
     ty: clamp(Math.floor((py - HUD) / TILE), 0, ROWS - 1),
   };
 }
-function isWalkableTile(L, tx, ty) {
+
+function walkable(L, tx, ty) {
   if (tx < 0 || ty < 0 || tx >= COLS || ty >= ROWS) return false;
   const ch = L.grid[ty][tx];
   if (SOLID.has(ch)) return false;
   if (ch === 'D' && !L.doorOpen) return false;
   return true;
 }
-function nearestWalkableTile(L, tx, ty) {
-  if (isWalkableTile(L, tx, ty)) return { tx, ty };
-  let best = null, bestD = Infinity;
-  for (let rad = 1; rad <= 6; rad++) {
-    for (let dy = -rad; dy <= rad; dy++) {
-      for (let dx = -rad; dx <= rad; dx++) {
-        if (Math.abs(dx) !== rad && Math.abs(dy) !== rad) continue;
-        const nx = tx + dx, ny = ty + dy;
-        if (isWalkableTile(L, nx, ny)) {
-          const d = dx * dx + dy * dy;
-          if (d < bestD) { bestD = d; best = { tx: nx, ty: ny }; }
-        }
+
+// Nearest standable tile, searching outward ring by ring. Used to repair
+// authored waypoints/targets that land in masonry instead of trusting them.
+function snapTile(L, tx, ty) {
+  if (walkable(L, tx, ty)) return { tx, ty };
+  for (let ring = 1; ring <= 7; ring++) {
+    let best = null;
+    let bestD = Infinity;
+    for (let dy = -ring; dy <= ring; dy++) {
+      for (let dx = -ring; dx <= ring; dx++) {
+        if (Math.max(Math.abs(dx), Math.abs(dy)) !== ring) continue;
+        const nx = tx + dx;
+        const ny = ty + dy;
+        if (!walkable(L, nx, ny)) continue;
+        const d = dx * dx + dy * dy;
+        if (d < bestD) { bestD = d; best = { tx: nx, ty: ny }; }
       }
     }
     if (best) return best;
   }
   return { tx: clamp(tx, 1, COLS - 2), ty: clamp(ty, 1, ROWS - 2) };
 }
-function findTilePath(L, startTx, startTy, goalTx, goalTy) {
-  if (startTx === goalTx && startTy === goalTy) return [];
-  if (!isWalkableTile(L, goalTx, goalTy)) return null;
-  const total = COLS * ROWS;
-  const visited = new Uint8Array(total);
-  const parent = new Int16Array(total).fill(-1);
-  const qx = new Int16Array(total);
-  const qy = new Int16Array(total);
-  let head = 0, tail = 0;
-  const sIdx = startTy * COLS + startTx;
-  const gIdx = goalTy * COLS + goalTx;
-  visited[sIdx] = 1;
-  qx[tail] = startTx; qy[tail] = startTy; tail++;
-  const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
-  let found = false;
-  while (head < tail) {
-    const cx = qx[head], cy = qy[head]; head++;
-    const cIdx = cy * COLS + cx;
-    if (cIdx === gIdx) { found = true; break; }
-    for (let i = 0; i < 4; i++) {
-      const nx = cx + dirs[i][0], ny = cy + dirs[i][1];
-      if (!isWalkableTile(L, nx, ny)) continue;
-      const nIdx = ny * COLS + nx;
-      if (visited[nIdx]) continue;
-      visited[nIdx] = 1;
-      parent[nIdx] = cIdx;
-      qx[tail] = nx; qy[tail] = ny; tail++;
+
+// Breadth-first route between tiles. Returns world-space waypoints (tile
+// centres, start excluded), [] when already there, null when unreachable.
+function routeTiles(L, sx, sy, gx, gy) {
+  if (sx === gx && sy === gy) return [];
+  if (!walkable(L, gx, gy)) return null;
+  const key = (x, y) => y * COLS + x;
+  const cameFrom = new Map([[key(sx, sy), -1]]);
+  const queue = [[sx, sy]];
+  for (let head = 0; head < queue.length; head++) {
+    const [cx, cy] = queue[head];
+    if (cx === gx && cy === gy) break;
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const nx = cx + dx;
+      const ny = cy + dy;
+      if (!walkable(L, nx, ny) || cameFrom.has(key(nx, ny))) continue;
+      cameFrom.set(key(nx, ny), key(cx, cy));
+      queue.push([nx, ny]);
     }
   }
-  if (!found) return null;
-  const rev = [];
-  let cur = gIdx;
-  while (cur !== -1 && cur !== sIdx) {
-    rev.push(tileCenter(cur % COLS, Math.floor(cur / COLS)));
-    cur = parent[cur];
+  if (!cameFrom.has(key(gx, gy))) return null;
+  const path = [];
+  for (let cur = key(gx, gy); cur !== -1 && cur !== key(sx, sy); cur = cameFrom.get(cur)) {
+    path.push(tileCenter(cur % COLS, Math.floor(cur / COLS)));
   }
-  rev.reverse();
-  return rev;
+  return path.reverse();
 }
-function validateRouteTiles(L, label, rawTiles, warnings) {
-  const safe = rawTiles.map(([tx, ty], wi) => {
-    if (!isWalkableTile(L, tx, ty)) {
-      const fb = nearestWalkableTile(L, tx, ty);
-      warnings.push(`${label} wp[${wi}] (${tx},${ty}) blocked; snapped to (${fb.tx},${fb.ty})`);
-      return [fb.tx, fb.ty];
-    }
-    return [tx, ty];
+
+// Validate an authored patrol: snap blocked waypoints to standable tiles
+// and warn about legs with no route, so level data errors surface loudly.
+function checkedPatrol(L, label, raw, warnings) {
+  const tiles = raw.map(([tx, ty], i) => {
+    if (walkable(L, tx, ty)) return [tx, ty];
+    const s = snapTile(L, tx, ty);
+    warnings.push(`${label} waypoint ${i} (${tx},${ty}) blocked, snapped to (${s.tx},${s.ty})`);
+    return [s.tx, s.ty];
   });
-  for (let i = 0; i < safe.length; i++) {
-    const a = safe[i], b = safe[(i + 1) % safe.length];
-    if (findTilePath(L, a[0], a[1], b[0], b[1]) === null) {
-      warnings.push(`${label} segment ${i}->${(i + 1) % safe.length} (${a[0]},${a[1]})->(${b[0]},${b[1]}) unreachable`);
+  for (let i = 0; i < tiles.length; i++) {
+    const [ax, ay] = tiles[i];
+    const [bx, by] = tiles[(i + 1) % tiles.length];
+    if (routeTiles(L, ax, ay, bx, by) === null) {
+      warnings.push(`${label} leg ${i} (${ax},${ay})->(${bx},${by}) has no route`);
     }
   }
-  return safe.map(([tx, ty]) => tileCenter(tx, ty));
+  return tiles.map(([tx, ty]) => tileCenter(tx, ty));
+}
+
+// Can a guard body of radius r travel the straight segment without clipping
+// cover? Samples the centre line plus four shoulder offsets.
+function clearRun(ax, ay, bx, by, r = 12) {
+  const steps = Math.max(1, Math.ceil(dist(ax, ay, bx, by) / 6));
+  const off = r * 0.75;
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    const x = ax + (bx - ax) * t;
+    const y = ay + (by - ay) * t;
+    if (isSolidAt(x, y)) return false;
+    if (isSolidAt(x - off, y - off) || isSolidAt(x + off, y - off)) return false;
+    if (isSolidAt(x - off, y + off) || isSolidAt(x + off, y + off)) return false;
+  }
+  return true;
+}
+
+function wallBetween(ax, ay, bx, by) {
+  const steps = Math.max(1, Math.ceil(dist(ax, ay, bx, by) / 5));
+  for (let i = 1; i < steps; i++) {
+    const t = i / steps;
+    if (isSolidAt(ax + (bx - ax) * t, ay + (by - ay) * t)) return true;
+  }
+  return false;
 }
 
 function loadLevel(index) {
@@ -234,7 +266,7 @@ function loadLevel(index) {
     player: { x: 60, y: HUD + 60, dir: 0, speed: 0, sneak: false, stepT: 0, moving: false },
     guards: [], cameras: [], particles: [], pebbleFlights: [], smokes: [], ripples: [],
     parcel: null, key: null, exit: null, exits: [], lamps: [], toast: null, toastT: 0,
-    shake: 0, flash: 0, seen: 0, validationWarnings: [],
+    shake: 0, flash: 0, seen: 0, warnings: [],
   };
   for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) {
     const ch = grid[y][x]; const c = tileCenter(x, y);
@@ -244,36 +276,32 @@ function loadLevel(index) {
     if (ch === 'X') L.exits.push({ x: c.x, y: c.y });
     if (ch === 'L') L.lamps.push({ x: c.x, y: c.y, phase: hash(x, y, 7) * 6.28 });
   }
-  if (L.exits.length > 0) {
-    const mid = L.exits[Math.floor(L.exits.length / 2)];
-    L.exit = { x: mid.x, y: mid.y };
-  }
+  // The gate drawing anchors on the middle exit cell; any exit cell counts
+  // for escaping, so a three-cell gate never has dead edges.
+  if (L.exits.length) L.exit = { ...L.exits[Math.floor(L.exits.length / 2)] };
   L.guards = def.guards.map((g, i) => {
-    const patrol = validateRouteTiles(L, `L${index + 1} G${i} patrol`, g.patrol, L.validationWarnings);
+    const patrol = checkedPatrol(L, `district ${index + 1} guard ${i}`, g.patrol, L.warnings);
     const parcelPatrol = g.parcelPatrol
-      ? validateRouteTiles(L, `L${index + 1} G${i} parcelPatrol`, g.parcelPatrol, L.validationWarnings)
+      ? checkedPatrol(L, `district ${index + 1} guard ${i} post-parcel`, g.parcelPatrol, L.warnings)
       : null;
-    let parcelAlertTarget = null;
-    if (g.parcelAlertTarget) {
-      const [atx, aty] = g.parcelAlertTarget;
-      const safeT = isWalkableTile(L, atx, aty) ? { tx: atx, ty: aty } : nearestWalkableTile(L, atx, aty);
-      parcelAlertTarget = tileCenter(safeT.tx, safeT.ty);
+    let parcelTarget = null;
+    if (g.parcelTarget) {
+      const s = snapTile(L, g.parcelTarget[0], g.parcelTarget[1]);
+      parcelTarget = tileCenter(s.tx, s.ty);
     }
     const start = patrol[0];
-    const initDir = patrol.length > 1
+    const facing = patrol.length > 1
       ? Math.atan2(patrol[1].y - start.y, patrol[1].x - start.x)
       : i * 1.7;
     return {
-      x: start.x, y: start.y, dir: initDir, patrol, parcelPatrol, parcelAlertTarget,
+      x: start.x, y: start.y, dir: facing, patrol, parcelPatrol, parcelTarget,
       wp: 1 % patrol.length, speedMul: g.speed, state: 'patrol', meter: 0,
       waitT: 0, lookDir: 0, target: null, lastSeen: null, loseT: 0, stepT: hash(i, 3) * 0.4,
-      path: [], pathGoalKey: '', stuckT: 0, giveUpT: 0, rerouted: false,
+      route: [], routeKey: '', stuckT: 0, giveUpT: 0, rerouted: false,
       range: 235, fov: 1.15, id: i,
     };
   });
-  if (L.validationWarnings.length > 0) {
-    console.warn('[Moonlit Courier] Patrol validation warnings:', L.validationWarnings);
-  }
+  if (L.warnings.length) console.warn('[Moonlit Courier] patrol checks:', L.warnings);
   L.cameras = def.cameras.map((c) => {
     const p = tileCenter(c.x, c.y);
     return { x: p.x, y: p.y, base: c.base, sweep: c.sweep, period: c.period, dir: c.base, meter: 0, range: 215, fov: 0.85, cooldown: 0 };
@@ -320,29 +348,6 @@ function moveCircle(e, dx, dy, r) {
   e.x = clamp(e.x, 18, W - 18);
   e.y = clamp(e.y, HUD + 18, H - 18);
 }
-function hasClearMoveLine(ax, ay, bx, by, r = 11) {
-  const d = dist(ax, ay, bx, by);
-  const steps = Math.max(1, Math.ceil(d / 6));
-  const off = r * 0.78;
-  for (let i = 1; i <= steps; i++) {
-    const t = i / steps;
-    const x = ax + (bx - ax) * t, y = ay + (by - ay) * t;
-    if (isSolidAt(x, y) || isSolidAt(x - off, y - off) || isSolidAt(x + off, y - off)
-      || isSolidAt(x - off, y + off) || isSolidAt(x + off, y + off)) {
-      return false;
-    }
-  }
-  return true;
-}
-function hasNoWallBetween(ax, ay, bx, by) {
-  const d = dist(ax, ay, bx, by);
-  const steps = Math.max(1, Math.ceil(d / 5));
-  for (let i = 1; i < steps; i++) {
-    const t = i / steps;
-    if (isSolidAt(ax + (bx - ax) * t, ay + (by - ay) * t)) return false;
-  }
-  return true;
-}
 function lineOfSight(ax, ay, bx, by) {
   const d = dist(ax, ay, bx, by);
   const steps = Math.max(1, Math.ceil(d / 7));
@@ -367,14 +372,14 @@ function toast(text) {
 
 function startCampaign() {
   runMode = 'campaign';
-  campaignResults = [];
+  results = [];
   startLevel(0, false);
 }
 function startLevel(index, single) {
   levelIndex = index;
   showHelp = false;
   runMode = single ? 'single' : 'campaign';
-  if (single) campaignResults = [];
+  if (single) results = [];
   loadLevel(index);
   screen = 'intro';
   sfx.ui();
@@ -386,8 +391,10 @@ function restartLevel() {
 }
 function nextLevel() {
   if (runMode === 'single') {
+    // A district picked from the title settles on its own; walking forward
+    // from it stays in single-district mode instead of inventing a campaign.
     if (levelIndex + 1 < LEVELS.length) startLevel(levelIndex + 1, true);
-    else screen = 'title';
+    else { showHelp = false; screen = 'title'; }
     return;
   }
   if (levelIndex + 1 >= LEVELS.length) { screen = 'campaign'; return; }
@@ -403,30 +410,36 @@ function throwPebble(tx, ty) {
   const t = d > maxRange ? maxRange / d : 1;
   let gx = clamp(p.x + (tx - p.x) * t, 20, W - 20);
   let gy = clamp(p.y + (ty - p.y) * t, HUD + 20, H - 20);
-  // Stop pebbles before solid stone walls / closed doors so they never land inside masonry.
+  // A pebble stops at the first stone wall or closed door on its arc, so it
+  // can never land inside masonry and lure guards to an unreachable tile.
   const steps = Math.max(1, Math.ceil(dist(p.x, p.y, gx, gy) / 6));
-  let lx = p.x, ly = p.y;
+  let lx = p.x;
+  let ly = p.y;
   for (let i = 1; i <= steps; i++) {
     const k = i / steps;
-    const nx = p.x + (gx - p.x) * k, ny = p.y + (gy - p.y) * k;
+    const nx = p.x + (gx - p.x) * k;
+    const ny = p.y + (gy - p.y) * k;
     const ch = tileAt(nx, ny);
     if (ch === '#' || (ch === 'D' && !L.doorOpen)) { gx = lx; gy = ly; break; }
     lx = nx; ly = ny;
   }
   if (isSolidAt(gx, gy)) {
-    const wt = worldToTile(gx, gy);
-    const fb = nearestWalkableTile(L, wt.tx, wt.ty);
-    const c = tileCenter(fb.tx, fb.ty);
+    const s = snapTile(L, tileOf(gx, gy).tx, tileOf(gx, gy).ty);
+    const c = tileCenter(s.tx, s.ty);
     gx = c.x; gy = c.y;
   }
   L.pebbles--; L.pebblesUsed++;
-  L.pebbleFlights.push({ x0: p.x, y0: p.y, x1: gx, y1: gy, t: 0, dur: 0.34 + dist(p.x, p.y, gx, gy) / 1400 });
+  L.pebbleFlights.push({
+    x0: p.x, y0: p.y, x1: gx, y1: gy, t: 0,
+    dur: 0.34 + dist(p.x, p.y, gx, gy) / 1400,
+  });
   p.dir = Math.atan2(gy - p.y, gx - p.x);
   sfx.pebbleThrow();
 }
 function pebbleLands(x, y) {
   sfx.pebbleLand();
   ring(x, y, '#ffd98a');
+  // Expanding sound rings show exactly how far the clink carries.
   level.ripples.push(
     { x, y, r: 10, maxR: 155, life: 0.95, maxLife: 0.95 },
     { x, y, r: 4, maxR: 105, life: 0.72, maxLife: 0.72 },
@@ -476,16 +489,18 @@ function ring(x, y, color) {
 }
 function investigate(g, x, y, meterFloor) {
   if (g.state === 'alert') return;
-  const gt = worldToTile(x, y);
-  const safe = nearestWalkableTile(level, gt.tx, gt.ty);
-  const target = isWalkableTile(level, gt.tx, gt.ty) ? { x, y } : tileCenter(safe.tx, safe.ty);
+  // Targets inside walls (a last-seen point behind a crate, say) snap to the
+  // nearest standable tile so the guard investigates beside the cover.
+  const t = tileOf(x, y);
+  g.target = walkable(level, t.tx, t.ty)
+    ? { x, y }
+    : tileCenter(snapTile(level, t.tx, t.ty).tx, snapTile(level, t.tx, t.ty).ty);
   g.state = 'investigate';
-  g.target = target;
   g.meter = Math.max(g.meter, meterFloor);
   g.waitT = 0;
   g.giveUpT = 0;
-  g.path = [];
-  g.pathGoalKey = '';
+  g.route = [];
+  g.routeKey = '';
 }
 function raiseAlert(g) {
   if (g.state !== 'alert') {
@@ -497,77 +512,77 @@ function raiseAlert(g) {
   g.state = 'alert';
   g.meter = 1;
   g.loseT = 0;
-  g.path = [];
-  g.pathGoalKey = '';
+  g.route = [];
+  g.routeKey = '';
 }
-function returnToPatrol(g) {
+
+function backToPatrol(g) {
   g.state = 'patrol';
   g.waitT = 0;
   g.giveUpT = 0;
   g.meter = Math.min(g.meter, 0.3);
-  g.path = [];
-  g.pathGoalKey = '';
-  // Resume toward the nearest reachable patrol waypoint for natural recovery.
-  let bestWp = g.wp, bestD = Infinity;
-  for (let i = 0; i < g.patrol.length; i++) {
-    const d = dist(g.x, g.y, g.patrol[i].x, g.patrol[i].y);
-    if (d < bestD) { bestD = d; bestWp = i; }
-  }
-  g.wp = bestWp;
+  g.route = [];
+  g.routeKey = '';
+  // Rejoin the patrol at whichever waypoint is closest, so recovery looks
+  // like a guard returning to his rounds rather than teleporting attention.
+  let best = g.wp;
+  let bestD = Infinity;
+  g.patrol.forEach((wp, i) => {
+    const d = dist(g.x, g.y, wp.x, wp.y);
+    if (d < bestD) { bestD = d; best = i; }
+  });
+  g.wp = best;
 }
-function steerGuardToward(g, goalX, goalY, speed, dt) {
+
+// Move a guard toward a goal, routing around cover when the straight line
+// is blocked. Returns 'moving' | 'arrived' | 'unreachable'.
+function steerGuard(g, goalX, goalY, speed, dt) {
   const L = level;
-  let sx = goalX, sy = goalY;
-  const directClear = g.stuckT <= 0.15 && hasClearMoveLine(g.x, g.y, goalX, goalY, 12);
-  if (directClear) {
-    g.path = [];
-    g.pathGoalKey = '';
+  let sx = goalX;
+  let sy = goalY;
+  if (g.stuckT <= 0.15 && clearRun(g.x, g.y, goalX, goalY)) {
+    g.route = [];
+    g.routeKey = '';
   } else {
-    const curT = worldToTile(g.x, g.y);
-    const rawGoal = worldToTile(goalX, goalY);
-    const goalT = nearestWalkableTile(L, rawGoal.tx, rawGoal.ty);
-    const key = `${goalT.tx},${goalT.ty}:${L.doorOpen ? 1 : 0}`;
-    if (g.pathGoalKey !== key || g.path.length === 0 || g.stuckT > 0.3) {
-      const startT = isWalkableTile(L, curT.tx, curT.ty) ? curT : nearestWalkableTile(L, curT.tx, curT.ty);
-      const nextPath = findTilePath(L, startT.tx, startT.ty, goalT.tx, goalT.ty);
-      if (nextPath === null) {
-        g.path = [];
-        g.pathGoalKey = key;
+    const goalTile = snapTile(L, tileOf(goalX, goalY).tx, tileOf(goalX, goalY).ty);
+    const key = `${goalTile.tx},${goalTile.ty}:${L.doorOpen ? 1 : 0}`;
+    if (g.routeKey !== key || g.route.length === 0 || g.stuckT > 0.3) {
+      const here = tileOf(g.x, g.y);
+      const start = walkable(L, here.tx, here.ty) ? here : snapTile(L, here.tx, here.ty);
+      const route = routeTiles(L, start.tx, start.ty, goalTile.tx, goalTile.ty);
+      if (route === null) {
+        g.route = [];
+        g.routeKey = key;
         return 'unreachable';
       }
-      g.path = nextPath;
-      g.pathGoalKey = key;
+      g.route = route;
+      g.routeKey = key;
       g.stuckT = 0;
     }
-    while (g.path.length > 0 && dist(g.x, g.y, g.path[0].x, g.path[0].y) < 12) {
-      g.path.shift();
-    }
-    while (g.path.length > 1 && hasClearMoveLine(g.x, g.y, g.path[1].x, g.path[1].y, 12)) {
-      g.path.shift();
-    }
-    if (g.path.length > 0) {
-      sx = g.path[0].x;
-      sy = g.path[0].y;
-    }
+    // Drop reached waypoints, and skip ahead whenever a later waypoint is
+    // directly reachable — that keeps paths from looking like grid steps.
+    while (g.route.length && dist(g.x, g.y, g.route[0].x, g.route[0].y) < 12) g.route.shift();
+    while (g.route.length > 1 && clearRun(g.x, g.y, g.route[1].x, g.route[1].y)) g.route.shift();
+    if (g.route.length) { sx = g.route[0].x; sy = g.route[0].y; }
   }
 
-  const dx = sx - g.x, dy = sy - g.y;
+  const dx = sx - g.x;
+  const dy = sy - g.y;
   const d = Math.hypot(dx, dy);
   if (d < 1) return 'arrived';
-  const ang = Math.atan2(dy, dx);
-  const diff = angDiff(ang, g.dir);
-  g.dir += clamp(diff, -dt * 6.0, dt * 6.0);
-  const turnFactor = Math.abs(diff) > 1.35 ? 0.45 : 1.0;
-  const step = speed * turnFactor * dt;
-  const before = { x: g.x, y: g.y };
+  const turn = angDiff(Math.atan2(dy, dx), g.dir);
+  g.dir += clamp(turn, -dt * 6, dt * 6);
+  // Sharp turns bleed speed, so guards pivot instead of orbiting corners.
+  const step = speed * (Math.abs(turn) > 1.35 ? 0.45 : 1) * dt;
+  const beforeX = g.x;
+  const beforeY = g.y;
   moveCircle(g, (dx / d) * step, (dy / d) * step, 12);
-  if (dist(before.x, before.y, g.x, g.y) < step * 0.25) {
+  if (dist(beforeX, beforeY, g.x, g.y) < step * 0.25) {
     g.stuckT += dt;
-    // Gently center inside current tile to clear snagging wall corners.
-    const curT = worldToTile(g.x, g.y);
-    const center = tileCenter(curT.tx, curT.ty);
-    const cd = dist(g.x, g.y, center.x, center.y);
-    if (cd > 1) moveCircle(g, ((center.x - g.x) / cd) * step * 0.65, ((center.y - g.y) / cd) * step * 0.65, 12);
+    // Snagged on a corner: ease toward the tile centre to clear the lip.
+    const c = tileCenter(tileOf(g.x, g.y).tx, tileOf(g.x, g.y).ty);
+    const cd = dist(g.x, g.y, c.x, c.y);
+    if (cd > 1) moveCircle(g, ((c.x - g.x) / cd) * step * 0.65, ((c.y - g.y) / cd) * step * 0.65, 12);
   } else {
     g.stuckT = Math.max(0, g.stuckT - dt * 2);
   }
@@ -630,8 +645,8 @@ function updateGuard(g, dt) {
     } else if (dist(g.x, g.y, wp.x, wp.y) < 12) {
       g.wp = (g.wp + 1) % g.patrol.length;
       g.waitT = 1.1;
-      g.path = [];
-      g.pathGoalKey = '';
+      g.route = [];
+      g.routeKey = '';
     } else { tx = wp.x; ty = wp.y; speed = 74 * g.speedMul; }
   } else if (g.state === 'investigate') {
     const t = g.target || g.patrol[g.wp];
@@ -641,25 +656,27 @@ function updateGuard(g, dt) {
     } else {
       g.waitT += dt;
       g.dir += Math.sin(elapsed * 2.2 + g.id) * dt * 2.4;
-      if (g.waitT > 1.9) returnToPatrol(g);
+      if (g.waitT > 1.9) backToPatrol(g);
     }
   } else if (g.state === 'alert') {
     const t = seen > 0 ? p : (g.lastSeen || p);
     if (seen > 0) g.loseT = 0; else g.loseT += dt;
     if (dist(g.x, g.y, t.x, t.y) > 8) { tx = t.x; ty = t.y; speed = 168 * g.speedMul; }
     if (g.loseT > 3.4) {
-      g.state = 'investigate'; g.target = { x: t.x, y: t.y }; g.waitT = 0; g.giveUpT = 0; g.meter = 0.55;
-      g.path = []; g.pathGoalKey = '';
+      g.state = 'investigate'; g.target = { x: t.x, y: t.y };
+      g.waitT = 0; g.giveUpT = 0; g.meter = 0.55;
+      g.route = []; g.routeKey = '';
       toast('You shook them off… stay quiet');
     }
   }
 
   if (tx !== null) {
-    const status = steerGuardToward(g, tx, ty, speed, dt);
+    const status = steerGuard(g, tx, ty, speed, dt);
     if (status === 'unreachable') {
-      if (g.state === 'investigate') {
-        g.giveUpT = 9;
-      } else if (g.state === 'patrol') {
+      // No route exists (locked vault, say): give up gracefully instead of
+      // pressing against the wall forever.
+      if (g.state === 'investigate') g.giveUpT = 9;
+      else if (g.state === 'patrol') {
         g.wp = (g.wp + 1) % g.patrol.length;
         g.waitT = 0.6;
       }
@@ -670,7 +687,8 @@ function updateGuard(g, dt) {
   if (!p.sneak && p.moving && g.state === 'patrol' && dist(g.x, g.y, p.x, p.y) < 92) {
     investigate(g, p.x, p.y, 0.4);
   }
-  if (dist(g.x, g.y, p.x, p.y) < 27 && hasNoWallBetween(g.x, g.y, p.x, p.y)) caught(g);
+  // A guard cannot grab through a wall corner.
+  if (dist(g.x, g.y, p.x, p.y) < 27 && !wallBetween(g.x, g.y, p.x, p.y)) caught(g);
 }
 
 function dust(x, y, prefix) {
@@ -735,7 +753,7 @@ function update(dt) {
   }
   L.pebbleFlights = L.pebbleFlights.filter((f) => f.t < 1.05);
 
-  // --- sound ripples
+  // --- pebble sound rings expand and fade
   for (const rp of L.ripples) {
     rp.life -= dt;
     const prog = 1 - clamp(rp.life / rp.maxLife, 0, 1);
@@ -773,22 +791,24 @@ function update(dt) {
   if (L.parcel && !L.parcel.taken && dist(p.x, p.y, L.parcel.x, L.parcel.y) < 30) {
     L.parcel.taken = true; L.hasParcel = true;
     sfx.pickup(); ring(L.parcel.x, L.parcel.y, '#ffd98a');
-    let reroutedAny = false;
+    // District III answers the theft: its east guard abandons his rounds
+    // and watches the lamplit shortcut to the gate, so the short way out
+    // stops being the free way out.
+    let shifted = false;
     for (const g of L.guards) {
-      if (g.parcelPatrol && !g.rerouted) {
-        g.rerouted = true;
-        g.patrol = g.parcelPatrol;
-        g.wp = 0;
-        g.path = [];
-        g.pathGoalKey = '';
-        g.waitT = 0;
-        if (g.state !== 'alert' && g.parcelAlertTarget) {
-          investigate(g, g.parcelAlertTarget.x, g.parcelAlertTarget.y, 0.35);
-        }
-        reroutedAny = true;
+      if (!g.parcelPatrol || g.rerouted) continue;
+      g.rerouted = true;
+      g.patrol = g.parcelPatrol;
+      g.wp = 0;
+      g.route = [];
+      g.routeKey = '';
+      g.waitT = 0;
+      if (g.state !== 'alert' && g.parcelTarget) {
+        investigate(g, g.parcelTarget.x, g.parcelTarget.y, 0.35);
       }
+      shifted = true;
     }
-    toast(reroutedAny
+    toast(shifted
       ? 'Parcel secured! A guard shifts to the lamplit east lane — slip to the moon gate.'
       : 'Parcel secured. Now reach the moon gate — unseen.');
   }
@@ -797,8 +817,8 @@ function update(dt) {
     sfx.key(); ring(L.key.x, L.key.y, '#ffe9a8');
     toast('Brass key lifted. Press E at the locked door.');
   }
-  const atExit = L.exits.some((ex) => dist(p.x, p.y, ex.x, ex.y) < 34);
-  if (L.exit && atExit) {
+  const atGate = L.exits.some((ex) => dist(p.x, p.y, ex.x, ex.y) < 34);
+  if (L.exit && atGate) {
     if (L.hasParcel) completeLevel();
     else if (!L.exitHintT || L.time - L.exitHintT > 3) {
       L.exitHintT = L.time;
@@ -818,13 +838,15 @@ function completeLevel() {
   if (screen !== 'play') return;
   const L = level;
   if (runMode === 'campaign') {
-    campaignResults[levelIndex] = {
+    // Overwrite this district's slot: replaying for a better grade replaces
+    // the old result rather than adding a phantom fourth district.
+    results[levelIndex] = {
       time: L.time,
       detections: L.detections,
       pebblesUsed: L.pebblesUsed,
     };
-    const totals = campaignTotals();
-    screen = (levelIndex + 1 >= LEVELS.length && totals.levels === LEVELS.length) ? 'campaign' : 'complete';
+    const done = campaignTotals().levels === LEVELS.length;
+    screen = levelIndex + 1 >= LEVELS.length && done ? 'campaign' : 'complete';
   } else {
     screen = 'complete';
   }
@@ -841,44 +863,49 @@ function completeLevel() {
 // ---------------------------------------------------------------- render
 
 function conePolygon(x, y, dir, range, fov) {
-  // Ray-march the cone so walls, crates, closed doors and smoke clouds genuinely clip vision.
-  const pts = [{ x, y }];
-  const detail = closeView();
+  // Ray-march the cone so cover genuinely clips what a guard can see.
+  // Smoke clips it too: the drawn cone must match the simulated one, or
+  // players would distrust the very tool meant to save them. The close
+  // camera magnifies everything, so it gets more rays and a bisection
+  // refine on the first blocking contact to hide the march step.
+  const detail = closeViewOn();
   const rays = detail ? 128 : 48;
   const smokes = level ? level.smokes : [];
+  const pts = [{ x, y }];
   for (let i = 0; i <= rays; i++) {
     const a = dir - fov / 2 + (fov * i) / rays;
-    const ca = Math.cos(a), sa = Math.sin(a);
+    const ca = Math.cos(a);
+    const sa = Math.sin(a);
     let d = range;
     for (let s = 10; s <= range; s += 5) {
-      const rx = x + ca * s, ry = y + sa * s;
+      const rx = x + ca * s;
+      const ry = y + sa * s;
       if (blocksVisionAt(rx, ry)) { d = s; break; }
-      if (detail) continue;
-      let inSmoke = false;
-      for (let j = 0; j < smokes.length; j++) {
-        const sm = smokes[j];
-        if (Math.hypot(rx - sm.x, ry - sm.y) < sm.r * 0.78) { inSmoke = true; break; }
+      if (!detail && smokes.some((sm) => Math.hypot(rx - sm.x, ry - sm.y) < sm.r * 0.78)) {
+        d = s;
+        break;
       }
-      if (inSmoke) { d = s; break; }
     }
     if (detail) {
-      // The 5px steps would show as jagged edges under magnification.
-      // Refine first contact with the same masonry and smoke disks.
       if (d < range) {
         let lo = Math.max(0, d - 5);
         for (let n = 0; n < 5; n++) {
-          const mid = (lo + d) * .5;
-          if (blocksVisionAt(x + ca*mid, y + sa*mid)) d = mid;
+          const mid = (lo + d) / 2;
+          if (blocksVisionAt(x + ca * mid, y + sa * mid)) d = mid;
           else lo = mid;
         }
       }
+      // Exact ray-vs-disc entry for each smoke cloud.
       for (const cloud of smokes) {
-        const dx = cloud.x - x, dy = cloud.y - y;
-        const proj = dx*ca + dy*sa, perp = dx*sa - dy*ca;
-        const delta = (cloud.r*.78)**2 - perp**2;
-        if (delta < 0) continue;
-        const half = Math.sqrt(delta);
-        if (proj + half >= 0) d = Math.min(d, Math.max(0, proj-half));
+        const dx = cloud.x - x;
+        const dy = cloud.y - y;
+        const along = dx * ca + dy * sa;
+        const across = dx * sa - dy * ca;
+        const rad = cloud.r * 0.78;
+        const disc = rad * rad - across * across;
+        if (disc < 0) continue;
+        const half = Math.sqrt(disc);
+        if (along + half >= 0) d = Math.min(d, Math.max(0, along - half));
       }
     }
     pts.push({ x: x + ca * d, y: y + sa * d });
@@ -899,7 +926,7 @@ function drawCone(w, range, fov, meter, alert) {
   ctx.fillStyle = grad;
   ctx.fill();
   ctx.strokeStyle = alert ? 'rgba(255,96,96,0.68)' : `rgba(${rC},${gC},${bC},0.32)`;
-  ctx.lineWidth = alert ? 2.0 : 1.2;
+  ctx.lineWidth = alert ? 2 : 1.2;
   ctx.stroke();
 }
 
@@ -924,7 +951,7 @@ function drawFloorAndProps() {
       ctx.beginPath(); ctx.arc(px + 20, py + 20, 118, 0, 6.29); ctx.fill();
     }
   }
-  // Rugs / worn paths for warmth in the stone.
+  // Rugs / worn paths for warmth in the stone (row is per-district).
   const rugRow = L.def.rugRow ?? 8;
   ctx.fillStyle = 'rgba(122,52,74,0.30)';
   ctx.fillRect(TILE * 8, HUD + TILE * rugRow, TILE * 16, TILE * 1);
@@ -1026,6 +1053,7 @@ function drawDoor(px, py) {
   ctx.fillStyle = 'rgba(255,233,168,0.9)';
   ctx.font = 'bold 9px Georgia, serif'; ctx.textAlign = 'center';
   ctx.fillText('LOCKED', px + 20, py + 37);
+  // Context prompt when the courier is close enough to try the door.
   if (screen === 'play' && dist(level.player.x, level.player.y, px + 20, py + 20) < 86) {
     const label = level.hasKey ? 'Press E to unlock' : 'Need brass key';
     ctx.font = 'bold 12px Georgia, serif';
@@ -1085,6 +1113,7 @@ function drawExit() {
   ctx.beginPath(); ctx.arc(x + 4, y - 55, 7.5, 0, 6.29); ctx.fill();
   ctx.font = 'bold 13px Georgia, serif'; ctx.textAlign = 'right';
   ctx.fillStyle = ready ? '#c8ffd8' : '#aebfff';
+  // District III's gate sits low; keep its label on-canvas.
   const labelY = y + 58 > H - 14 ? y - 62 : y + 58;
   ctx.fillText(ready ? 'MOON GATE — GO!' : 'MOON GATE', W - 12, labelY);
 }
@@ -1134,13 +1163,14 @@ function drawCourier(p) {
   if (hidden) ctx.globalAlpha = 0.55;
   const crouch = p.sneak ? 0.86 : 1;
   ctx.scale(1, crouch);
-  // Subtle cyan rim aura so the courier reads crisply even inside crimson cones.
+  // A cyan rim aura keeps the courier readable inside a crimson alert cone;
+  // hidden in a hedge it dims with her.
   if (!hidden) {
-    const rimGlow = ctx.createRadialGradient(0, 0, 10, 0, 0, 26);
-    rimGlow.addColorStop(0, 'rgba(120,245,255,0.28)');
-    rimGlow.addColorStop(1, 'rgba(120,245,255,0)');
-    ctx.fillStyle = rimGlow;
-    ctx.beginPath(); ctx.arc(0, 0, 26, 0, 6.29); ctx.fill();
+    const rim = ctx.createRadialGradient(0, 0, 10, 0, 0, 27);
+    rim.addColorStop(0, 'rgba(120,245,255,0.30)');
+    rim.addColorStop(1, 'rgba(120,245,255,0)');
+    ctx.fillStyle = rim;
+    ctx.beginPath(); ctx.arc(0, 0, 27, 0, 6.29); ctx.fill();
   }
   // Teal cloak, seen from above, hem swaying as she moves.
   const sway = p.moving ? Math.sin(elapsed * (p.sneak ? 7 : 11)) * 2.2 : 0;
@@ -1278,6 +1308,7 @@ function drawParticles() {
       ctx.globalAlpha = 1;
     }
   }
+  // Pebble sound rings: dashed gold circles expanding from the clink.
   for (const rp of level.ripples) {
     const a = clamp(rp.life / rp.maxLife, 0, 1);
     ctx.save();
@@ -1292,6 +1323,8 @@ function drawParticles() {
     ctx.restore();
   }
   for (const s of level.smokes) {
+    // Layered soft puffs read as billowing mist rather than a hard disc,
+    // with a dashed rim marking the true hiding radius.
     const g = ctx.createRadialGradient(s.x, s.y, 4, s.x, s.y, s.r);
     g.addColorStop(0, 'rgba(222,235,255,0.78)');
     g.addColorStop(0.55, 'rgba(196,216,248,0.48)');
@@ -1299,20 +1332,14 @@ function drawParticles() {
     g.addColorStop(1, 'rgba(180,204,245,0)');
     ctx.fillStyle = g;
     ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, 6.29); ctx.fill();
-    // Organic layered soft-gradient puffs so smoke reads as lush mist (not hard circles).
     const puffs = [
-      [-0.36, -0.22, 0.56, 0.34],
-      [0.34, -0.28, 0.52, 0.30],
-      [-0.24, 0.32, 0.54, 0.30],
-      [0.38, 0.24, 0.48, 0.28],
-      [0.04, -0.38, 0.46, 0.26],
-      [-0.06, 0.10, 0.62, 0.28],
+      [-0.36, -0.22, 0.56, 0.34], [0.34, -0.28, 0.52, 0.30],
+      [-0.24, 0.32, 0.54, 0.30], [0.38, 0.24, 0.48, 0.28],
+      [0.04, -0.38, 0.46, 0.26], [-0.06, 0.10, 0.62, 0.28],
     ];
-    for (let i = 0; i < puffs.length; i++) {
-      const [ox, oy, rad, alpha] = puffs[i];
-      const wobble = Math.sin(elapsed * 0.9 + i * 1.7) * 3.5;
-      const px = s.x + ox * s.r + wobble;
-      const py = s.y + oy * s.r + Math.cos(elapsed * 0.8 + i * 2.1) * 3.0;
+    puffs.forEach(([ox, oy, rad, alpha], i) => {
+      const px = s.x + ox * s.r + Math.sin(elapsed * 0.9 + i * 1.7) * 3.5;
+      const py = s.y + oy * s.r + Math.cos(elapsed * 0.8 + i * 2.1) * 3;
       const pr = s.r * rad;
       const pg = ctx.createRadialGradient(px, py, 2, px, py, pr);
       pg.addColorStop(0, `rgba(232,242,255,${alpha})`);
@@ -1320,7 +1347,7 @@ function drawParticles() {
       pg.addColorStop(1, 'rgba(190,212,248,0)');
       ctx.fillStyle = pg;
       ctx.beginPath(); ctx.arc(px, py, pr, 0, 6.29); ctx.fill();
-    }
+    });
     ctx.strokeStyle = 'rgba(200,228,255,0.36)';
     ctx.lineWidth = 1.4;
     ctx.setLineDash([7, 7]);
@@ -1419,8 +1446,11 @@ function drawAim() {
 }
 
 function drawWorld() {
-  if (closeView()) {
-    drawCloseView({ctx, L:level, W, H, HUD, TILE, elapsed, hash, conePolygon, tileAt, fmtTime, drawAim, drawDoor, drawParcel, drawKey, drawCamera, drawHUD, isMuted});
+  if (closeViewOn()) {
+    drawCloseView({
+      ctx, L: level, W, H, HUD, TILE, elapsed, hash, conePolygon, tileAt,
+      fmtTime, drawAim, drawDoor, drawParcel, drawKey, drawCamera, drawHUD, isMuted,
+    });
     return;
   }
   ctx.save();
@@ -1536,6 +1566,7 @@ function drawTitle() {
       'WASD / arrows — move        Shift — sneak (slow, quiet, harder to spot)',
       'Mouse — aim        Left-click — throw a pebble to lure guards away',
       'F / Right-click — smoke bomb        E — unlock door        R — restart',
+      'Hold V — close tracking camera        M — mute',
       '',
       'Yellow cones are eyes. Cover, crates and hedges break line of sight;',
       'lantern light exposes you, darkness and smoke hide you.',
@@ -1553,7 +1584,8 @@ function drawTitle() {
   ['I · Lantern Yard', 'II · Warehouse', 'III · Moon Gate'].forEach((label, i) => {
     button(W / 2 - 330 + i * 228, 512, 212, 46, label, () => startLevel(i, true));
   });
-  const hint = 'Keyboard + mouse · sound on for lantern-light footsteps · M mutes';
+  // Hint line on a dark pill so rooftops never swallow the text.
+  const hint = 'Keyboard + mouse · sound on for lantern-light footsteps · M mutes · hold V for close-up';
   ctx.font = '15px Georgia, serif';
   const hw = ctx.measureText(hint).width + 34;
   ctx.fillStyle = 'rgba(7,11,26,0.82)';
@@ -1595,14 +1627,13 @@ function drawComplete() {
   centerText(r.grade, p.y + 190, 'bold 96px Georgia, serif', '#f2c94c');
   centerText(r.label, p.y + 230, 'italic 20px Georgia, serif', '#dfe7ff');
   lines.forEach((line, i) => centerText(line, p.y + 266 + i * 28, '16.5px Georgia, serif', '#93a5d8'));
-  const singleLast = runMode === 'single' && levelIndex + 1 >= LEVELS.length;
-  if (singleLast) {
+  const lastSingle = runMode === 'single' && levelIndex + 1 >= LEVELS.length;
+  if (lastSingle) {
     button(W / 2 - 260, p.y + 302, 240, 52, 'Back to title', () => { showHelp = false; screen = 'title'; }, true);
-    button(W / 2 + 20, p.y + 302, 240, 52, 'Replay for S', restartLevel);
   } else {
     button(W / 2 - 260, p.y + 302, 240, 52, 'Next district  ▶', nextLevel, true);
-    button(W / 2 + 20, p.y + 302, 240, 52, 'Replay for S', restartLevel);
   }
+  button(W / 2 + 20, p.y + 302, 240, 52, 'Replay for S', restartLevel);
 }
 function drawCampaign() {
   if (level) drawWorld();
@@ -1613,37 +1644,72 @@ function drawCampaign() {
   const grade = totals.detections === 0 ? 'S' : totals.detections <= 4 ? 'A' : totals.detections <= 10 ? 'B' : 'C';
   centerText(grade, p.y + 228, 'bold 100px Georgia, serif', '#f2c94c');
   centerText(`Total time ${fmtTime(totals.time)} · Total detections ${totals.detections} · Districts ${totals.levels}/${LEVELS.length}`, p.y + 272, '17px Georgia, serif', '#93a5d8');
-  button(W / 2 - 140, p.y + 306, 280, 54, 'Back to title', () => { screen = 'title'; }, true);
+  button(W / 2 - 140, p.y + 306, 280, 54, 'Back to title', () => { showHelp = false; screen = 'title'; }, true);
 }
 
-// Screenshot staging: ?shot=cover|lure|escape|complete|title|help renders a real,
-// deterministic moment of the game for the entry's screenshots.
+// Screenshot staging: ?shot=cover|lure|escape|complete|title|help renders a
+// real, deterministic moment of the game for the entry's screenshots. Every
+// staged count (pebbles, smoke, key, parcel) matches what the HUD shows.
+function place(entity, tx, ty, dir) {
+  const c = tileCenter(tx, ty);
+  entity.x = c.x;
+  entity.y = c.y;
+  if (dir !== undefined) entity.dir = dir;
+  return entity;
+}
+
 function stageShot(name) {
   shotMode = name;
-  if (name === 'title') { screen = 'title'; showHelp = false; elapsed = 1.4; return; }
-  if (name === 'help') { screen = 'title'; showHelp = true; elapsed = 1.4; return; }
+  mouse.x = 0;
+  mouse.y = 0;
+  if (name === 'title' || name === 'help') {
+    screen = 'title';
+    showHelp = name === 'help';
+    elapsed = 1.4;
+    return;
+  }
   if (name === 'cover') {
-    // District III, after the pickup. Frame the east patrol and the ready gate.
-    loadLevel(2); screen = 'play'; elapsed = 3.0;
-    Object.assign(level.player,{x:1147,y:683,dir:0,moving:true,speed:196});
+    // District III just after the theft, through the close camera: the
+    // rerouted east guard's crimson cone breaks on the smoke the courier
+    // dropped, and she is already sprinting for the south-east gate.
+    loadLevel(2);
+    screen = 'play';
+    elapsed = 3.0;
+    const p = level.player;
+    Object.assign(p, { x: 1147, y: 683, dir: 0, moving: true, speed: 196 });
     level.hasParcel = level.parcel.taken = true;
     level.hasKey = level.key.taken = level.doorOpen = true;
     const east = level.guards[5];
-    const smokeAge = (level.player.x - 1092) / level.player.speed;
-    Object.assign(east,{x:972, y:655, dir:0.2292, state:'alert', meter:1 - .05 * smokeAge,
-      lastSeen:{x:1092,y:683}, loseT:smokeAge, rerouted:true, patrol:east.parcelPatrol, wp:0});
+    const smokeAge = (p.x - 1092) / p.speed;
+    Object.assign(east, {
+      x: 972, y: 655, dir: 0.2292, state: 'alert',
+      meter: 1 - 0.05 * smokeAge, lastSeen: { x: 1092, y: 683 },
+      loseT: smokeAge, rerouted: true, patrol: east.parcelPatrol, wp: 0,
+    });
     level.cameras[2].dir = 2.35;
-    level.smokes.push({x:1092,y:683,r:30+130*smokeAge,life:4.2-smokeAge});
-    level.seen = east.meter; level.time = 96; level.detections = 1;
-    level.pebblesUsed = 1; level.pebbles = level.def.pebbles - 1;
+    level.smokes.push({ x: 1092, y: 683, r: 30 + 130 * smokeAge, life: 4.2 - smokeAge });
+    level.seen = east.meter;
+    level.time = 96;
+    level.detections = 1;
+    level.pebblesUsed = 1;
+    level.pebbles = level.def.pebbles - 1;
     level.smoke = level.def.smoke - 1;
-    mouse.x = 0; mouse.y = 0;
-    level.particles.forEach((pt,i) => { pt.x = hash(i,37)*W; pt.y = HUD + hash(i,38)*(H-HUD); pt.phase = 6.28*hash(i,39); });
+    // Deterministic fireflies so the cover never changes between captures.
+    level.particles.forEach((pt, i) => {
+      pt.x = hash(i, 37) * W;
+      pt.y = HUD + hash(i, 38) * (H - HUD);
+      pt.phase = 6.28 * hash(i, 39);
+    });
   } else if (name === 'lure') {
-    // Shot 2: Thrown pebble sound ripples lure guard (?) while courier slips past cover.
-    loadLevel(0); screen = 'play'; elapsed = 2.4;
-    const p = level.player;
-    const c = tileCenter(11, 8); p.x = c.x; p.y = c.y + 4; p.dir = 0.05; p.sneak = true; p.moving = true;
+    // A pebble's sound rings pull two guards toward the noise while the
+    // courier slips past behind them.
+    loadLevel(0);
+    screen = 'play';
+    elapsed = 2.4;
+    const p = place(level.player, 11, 8, 0.05);
+    p.y += 4;
+    p.sneak = true;
+    p.moving = true;
     const lurePt = tileCenter(21, 5);
     level.ripples.push(
       { x: lurePt.x, y: lurePt.y, r: 78, maxR: 155, life: 0.55, maxLife: 0.95 },
@@ -1652,45 +1718,64 @@ function stageShot(name) {
     for (let i = 0; i < 12; i++) {
       const a = (i / 12) * Math.PI * 2;
       level.particles.push({
-        kind: 'spark', x: lurePt.x + Math.cos(a) * 18, y: lurePt.y + Math.sin(a) * 18,
+        kind: 'spark',
+        x: lurePt.x + Math.cos(a) * 18,
+        y: lurePt.y + Math.sin(a) * 18,
         vx: 0, vy: 0, life: 0.9, phase: 0, color: '#ffd98a',
       });
     }
-    level.guards[0].x = tileCenter(16, 5).x; level.guards[0].y = tileCenter(16, 5).y;
-    level.guards[0].dir = 0.02; level.guards[0].state = 'investigate'; level.guards[0].meter = 0.52;
-    level.guards[1].x = tileCenter(23, 8).x; level.guards[1].y = tileCenter(23, 8).y;
-    level.guards[1].dir = -1.8; level.guards[1].state = 'investigate'; level.guards[1].meter = 0.38;
-    level.guards[2].x = tileCenter(14, 15).x; level.guards[2].y = tileCenter(14, 15).y; level.guards[2].dir = 0.1;
-    level.seen = 0.52; level.time = 38; level.detections = 0;
-    level.pebblesUsed = 1; level.pebbles = level.def.pebbles - 1;
-    mouse.x = 0; mouse.y = 0;
+    const g0 = place(level.guards[0], 16, 5, 0.02);
+    g0.state = 'investigate';
+    g0.meter = 0.52;
+    const g1 = place(level.guards[1], 23, 8, -1.8);
+    g1.state = 'investigate';
+    g1.meter = 0.38;
+    place(level.guards[2], 14, 15, 0.1);
+    level.seen = 0.52;
+    level.time = 38;
+    level.detections = 0;
+    level.pebblesUsed = 1;
+    level.pebbles = level.def.pebbles - 1;
   } else if (name === 'escape') {
-    // Shot 3: Parcel secured in District III — rerouted guard watches lamplit east shortcut,
-    // shadowed hedge detour winds through courtyard & south to the glowing south-east moon gate.
-    loadLevel(2); screen = 'play'; elapsed = 2.8;
-    const p = level.player;
-    const c = tileCenter(19, 9); p.x = c.x + 12; p.y = c.y; p.dir = 2.45; p.sneak = true; p.moving = true;
-    level.hasParcel = true; level.parcel.taken = true;
-    level.hasKey = true; level.key.taken = true; level.doorOpen = true;
-    // Rerouted guard visibly patrolling the lamplit east shortcut.
-    level.guards[5].x = tileCenter(28, 11).x; level.guards[5].y = tileCenter(28, 11).y;
-    level.guards[5].dir = -1.78; level.guards[5].state = 'investigate'; level.guards[5].meter = 0.42; level.guards[5].rerouted = true;
-    level.guards[2].x = tileCenter(11, 9).x; level.guards[2].y = tileCenter(11, 9).y; level.guards[2].dir = Math.PI;
-    level.guards[3].x = tileCenter(13, 15).x; level.guards[3].y = tileCenter(13, 15).y; level.guards[3].dir = 0.05;
-    level.guards[1].x = tileCenter(25, 4).x; level.guards[1].y = tileCenter(25, 4).y; level.guards[1].dir = 1.65;
+    // Parcel secured in district III: the rerouted guard watches the
+    // lamplit east lane while the hedge detour winds south to the gate.
+    loadLevel(2);
+    screen = 'play';
+    elapsed = 2.8;
+    const p = place(level.player, 19, 9, 2.45);
+    p.x += 12;
+    p.sneak = true;
+    p.moving = true;
+    level.hasParcel = level.parcel.taken = true;
+    level.hasKey = level.key.taken = level.doorOpen = true;
+    const east = place(level.guards[5], 28, 11, -1.78);
+    east.state = 'investigate';
+    east.meter = 0.42;
+    east.rerouted = true;
+    place(level.guards[2], 11, 9, Math.PI);
+    place(level.guards[3], 13, 15, 0.05);
+    place(level.guards[1], 25, 4, 1.65);
     level.cameras[2].dir = 1.02;
-    level.seen = 0.42; level.time = 74; level.detections = 0;
-    level.pebblesUsed = 2; level.pebbles = level.def.pebbles - 2;
+    level.seen = 0.42;
+    level.time = 74;
+    level.detections = 0;
+    level.pebblesUsed = 2;
+    level.pebbles = level.def.pebbles - 2;
     level.smoke = level.def.smoke - 1;
-    mouse.x = 0; mouse.y = 0;
   } else if (name === 'complete') {
-    // Shot 4: S-rank Ghost settlement with fully consistent key, parcel, and pebble counts.
-    loadLevel(1); screen = 'complete'; elapsed = 2.6;
-    level.hasParcel = true; level.parcel.taken = true;
-    level.hasKey = true; level.key.taken = true; level.doorOpen = true;
-    level.player.x = level.exit.x - 60; level.player.y = level.exit.y; level.player.dir = 0;
-    level.time = 83; level.detections = 0;
-    level.pebblesUsed = 2; level.pebbles = level.def.pebbles - 2;
+    // S-rank ghost settlement, counts consistent with the HUD behind it.
+    loadLevel(1);
+    screen = 'complete';
+    elapsed = 2.6;
+    level.hasParcel = level.parcel.taken = true;
+    level.hasKey = level.key.taken = level.doorOpen = true;
+    level.player.x = level.exit.x - 60;
+    level.player.y = level.exit.y;
+    level.player.dir = 0;
+    level.time = 83;
+    level.detections = 0;
+    level.pebblesUsed = 2;
+    level.pebbles = level.def.pebbles - 2;
     level.smoke = level.def.smoke;
     level.seen = 0;
     for (let i = 0; i < 40; i++) {
@@ -1718,20 +1803,25 @@ function frame(now) {
   const dt = Math.min(0.05, (now - last) / 1000);
   last = now;
   if (!shotMode) update(dt);
-  else if (shotMode !== 'cover') { elapsed += dt * 0.25; if (level && level.toastT > 0) level.toastT = 2; }
+  else if (shotMode !== 'cover') {
+    elapsed += dt * 0.25;
+    if (level && level.toastT > 0) level.toastT = 2;
+  }
   draw();
+  // The cover is a frozen staged moment; one frame is the whole capture.
   if (shotMode !== 'cover') requestAnimationFrame(frame);
 }
 
 const shot = new URLSearchParams(location.search).get('shot');
 if (shot) stageShot(shot);
 else { loadLevel(0); screen = 'title'; }
+// Small handle for automated playtests; not used by the game itself.
 window.__moonlit = {
   get screen() { return screen; },
   get level() { return level; },
   get levelIndex() { return levelIndex; },
   get runMode() { return runMode; },
-  get campaignResults() { return campaignResults; },
+  get results() { return results; },
   get showHelp() { return showHelp; },
   set showHelp(v) { showHelp = Boolean(v); },
   campaignTotals,
@@ -1741,6 +1831,6 @@ window.__moonlit = {
   nextLevel,
   update,
   draw,
-  findTilePath: (sx, sy, gx, gy) => findTilePath(level, sx, sy, gx, gy),
+  routeTiles: (sx, sy, gx, gy) => routeTiles(level, sx, sy, gx, gy),
 };
 requestAnimationFrame(frame);

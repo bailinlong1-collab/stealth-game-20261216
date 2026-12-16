@@ -15,7 +15,12 @@ export function toggleMute() {
 }
 
 export function initAudio() {
-  if (ctx) { if (ctx.state === 'suspended') ctx.resume().catch(() => {}); return; }
+  if (ctx) {
+    // resume() returns a promise; a rejected one must not surface as an
+    // unhandled error just because the browser is being cautious.
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+    return;
+  }
   const AC = window.AudioContext || window.webkitAudioContext;
   if (!AC) return;
   try {
@@ -25,7 +30,9 @@ export function initAudio() {
     master.connect(ctx.destination);
     startPad();
   } catch {
+    // Audio is decoration; the game must run silently rather than not at all.
     ctx = null;
+    master = null;
   }
 }
 

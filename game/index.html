@@ -10,8 +10,12 @@
   * { box-sizing: border-box; }
   html, body { margin: 0; padding: 0; background: #070b18; }
   body {
-    min-height: 100vh; min-height: 100dvh; display: flex; flex-direction: column; align-items: center; justify-content: center;
-    font-family: Georgia, 'Times New Roman', serif; color: #dfe7ff; padding: 10px 14px; gap: 8px;
+    /* dvh keeps the whole frame + caption on small laptop viewports
+       (1366x768 and shorter) instead of pushing the caption off-screen. */
+    min-height: 100vh; min-height: 100dvh;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    font-family: Georgia, 'Times New Roman', serif; color: #dfe7ff;
+    padding: 10px 14px; gap: 8px;
     background:
       radial-gradient(1100px 520px at 78% -10%, rgba(255, 214, 140, .14), transparent 60%),
       radial-gradient(900px 600px at 12% 110%, rgba(64, 92, 180, .22), transparent 60%),
@@ -19,6 +23,7 @@
   }
   #frame {
     position: relative;
+    /* Fit by width and by height: 78px reserves room for the caption. */
     width: min(1280px, calc(100vw - 28px), calc((100vh - 78px) * 1.6));
     width: min(1280px, calc(100vw - 28px), calc((100dvh - 78px) * 1.6));
     max-height: calc(100vh - 78px);
@@ -32,13 +37,16 @@
   #caption {
     width: min(1280px, calc(100vw - 28px), calc((100vh - 78px) * 1.6));
     width: min(1280px, calc(100vw - 28px), calc((100dvh - 78px) * 1.6));
-    display: flex; justify-content: space-between; align-items: center; gap: 4px 12px; flex-wrap: wrap;
-    padding: 0 4px; font-size: 12.5px; line-height: 1.35; color: #93a5d8; letter-spacing: .02em;
+    display: flex; justify-content: space-between; align-items: center;
+    gap: 4px 12px; flex-wrap: wrap;
+    padding: 0 4px; font-size: 12.5px; line-height: 1.35;
+    color: #93a5d8; letter-spacing: .02em;
   }
   #caption b { color: #f2d492; font-weight: 600; }
   kbd {
     font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 11.5px; color: #e8eeff;
-    background: #16204a; border: 1px solid #31438a; border-bottom-width: 2px; border-radius: 5px; padding: 1px 5px;
+    background: #16204a; border: 1px solid #31438a; border-bottom-width: 2px;
+    border-radius: 5px; padding: 1px 5px;
   }
 </style>
 </head>

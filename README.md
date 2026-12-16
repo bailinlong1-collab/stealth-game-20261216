@@ -28,11 +28,11 @@ Or from the repository root: `node serve.ts` (Node 22).
 
 **Keyboard:** `WASD` / arrows move · `Shift` sneak (slow, quiet, harder to spot) ·
 `F` smoke bomb · `E` unlock door · `R` restart · `Esc` title · `M` mute.
-Hold **V** during play for the close tracking camera. Release it to see the full map.
-The cover uses this camera to frame a staged smoke escape in the third district.
-
-**Mouse:** aim with the dotted line, **left-click** to throw a pebble and lure guards
-away; **right-click** drops smoke without consuming a pebble. Menus are clickable; `1`–`3` jump to a district.
+Hold **V** during play for the close tracking camera; release it for the full
+map. The cover screenshot is staged through that camera.
+**Mouse:** aim with the dotted line, **left-click** to throw a pebble and lure
+guards away; **right-click** drops smoke without spending a pebble. Menus are
+clickable; `1`–`3` jump to a district.
 
 ## The stealth
 
@@ -41,9 +41,11 @@ away; **right-click** drops smoke without consuming a pebble. Menus are clickabl
 - **Suspicion, not instant failure** — a meter fills by distance, light and
   posture: lantern pools expose you, hedges and smoke hide you, sneaking
   halves your profile. A `?` guard investigates; a `!` guard hunts.
-- **Guard AI** — waypoint patrols with scanning pauses, noise investigation
+- **Guard AI** — waypoint patrols routed over the tile grid (they path around
+  cover instead of wedging on corners), scanning pauses, noise investigation
   (running feet and pebble landings carry), last-seen pursuit, and giving up
-  when you break line of sight long enough.
+  when you break line of sight long enough. In the Moon Gate district the
+  east guard repositions to watch the escape lane once the parcel is taken.
 - **Watch-crystals** — rotating camera cones that summon every guard when
   their meter fills.
 - **Three districts** — the Lantern Yard, the Warehouse of Quiet Things
@@ -61,7 +63,7 @@ away; **right-click** drops smoke without consuming a pebble. Menus are clickabl
 
 - `game/index.html` — page shell; `game/src/main.js` — engine, AI and rendering;
   `game/src/levels.js` — the three hand-built districts; `game/src/audio.js` —
-  procedural WebAudio. The optional tracking view is in `game/src/close-view.js`.
+  procedural WebAudio; `game/src/close-view.js` — the hold-V tracking camera.
 - `main.ts` — delivery entrypoint: stages `game/` + `screenshots/` and writes
   `dossier.json` with the vendored make.fun library (`vendor/makefun-game.ts`,
   copied unchanged from the competition kit).
