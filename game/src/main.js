@@ -29,6 +29,7 @@ const hash = (x, y, s = 0) => {
 };
 
 const SOLID = new Set(['#', 'C']);
+const HEAR_RUN = 92; // how far running footsteps carry, in pixels
 const VISION_BLOCK = new Set(['#', 'C']);
 
 let screen = 'title';           // title | intro | play | caught | complete | campaign
@@ -298,7 +299,9 @@ function loadLevel(index) {
       wp: 1 % patrol.length, speedMul: g.speed, state: 'patrol', meter: 0,
       waitT: 0, lookDir: 0, target: null, lastSeen: null, loseT: 0, stepT: hash(i, 3) * 0.4,
       route: [], routeKey: '', stuckT: 0, giveUpT: 0, rerouted: false,
-      range: 235, fov: 1.15, id: i,
+      sentinel: g.sentinel === true,
+      // A Sentinel sees farther down a narrower lane than a watchman.
+      range: g.sentinel ? 300 : 235, fov: g.sentinel ? 0.75 : 1.15, id: i,
     };
   });
   if (L.warnings.length) console.warn('[Moonlit Courier] patrol checks:', L.warnings);
@@ -445,7 +448,7 @@ function pebbleLands(x, y) {
     { x, y, r: 4, maxR: 105, life: 0.72, maxLife: 0.72 },
   );
   for (const g of level.guards) {
-    if (g.state !== 'alert' && dist(g.x, g.y, x, y) < 285) {
+    if (!g.sentinel && g.state !== 'alert' && dist(g.x, g.y, x, y) < 285) {
       investigate(g, x, y, 0.45);
     }
   }
@@ -683,8 +686,9 @@ function updateGuard(g, dt) {
     }
   }
 
-  // Running feet carry. Sneaking feet do not.
-  if (!p.sneak && p.moving && g.state === 'patrol' && dist(g.x, g.y, p.x, p.y) < 92) {
+  // Running feet carry; sneaking feet do not, and neither does
+  // pressing into a wall without actually going anywhere.
+  if (!p.sneak && p.moving && g.state === 'patrol' && dist(g.x, g.y, p.x, p.y) < HEAR_RUN) {
     investigate(g, p.x, p.y, 0.4);
   }
   // A guard cannot grab through a wall corner.
@@ -735,16 +739,25 @@ function update(dt) {
   if (keys.has('w') || keys.has('arrowup')) my -= 1;
   if (keys.has('s') || keys.has('arrowdown')) my += 1;
   p.sneak = keys.has('shift');
-  p.moving = mx !== 0 || my !== 0;
-  if (p.moving) {
+  if (mx !== 0 || my !== 0) {
     const len = Math.hypot(mx, my);
     const speed = (p.sneak ? 104 : 196) * (tileAt(p.x, p.y) === 'B' ? 0.62 : 1);
+    const startX = p.x, startY = p.y;
     moveCircle(p, (mx / len) * speed * dt, (my / len) * speed * dt, 12);
+    // Noise, dust and speed all key off how far the courier truly
+    // travelled after collisions, not off which keys are held.
+    const travelled = Math.hypot(p.x - startX, p.y - startY);
+    p.moving = travelled > 0.01;
+    p.speed = p.moving && dt > 0 ? travelled / dt : 0;
     p.dir = Math.atan2(my, mx);
-    p.speed = speed;
-    p.stepT -= dt;
-    if (p.stepT <= 0) { p.stepT = p.sneak ? 0.5 : 0.3; sfx.step(p.sneak); dust(p.x, p.y, 'rgba(190,205,255,'); }
-  } else p.speed = 0;
+    if (p.moving) {
+      p.stepT -= dt;
+      if (p.stepT <= 0) { p.stepT = p.sneak ? 0.5 : 0.3; sfx.step(p.sneak); dust(p.x, p.y, 'rgba(190,205,255,'); }
+    }
+  } else {
+    p.moving = false;
+    p.speed = 0;
+  }
 
   // --- pebble flights
   for (const f of L.pebbleFlights) {
@@ -916,7 +929,10 @@ function drawCone(w, range, fov, meter, alert) {
   const pts = conePolygon(w.x, w.y, w.dir, range, fov);
   const grad = ctx.createRadialGradient(w.x, w.y, 8, w.x, w.y, range);
   const heat = alert ? 1 : meter;
-  const rC = Math.round(255), gC = Math.round(214 - heat * 130), bC = Math.round(120 - heat * 80);
+  // Sentinel lanterns burn rose-red so his lane reads at a glance.
+  const rC = 255;
+  const gC = Math.round((w.sentinel ? 154 : 214) - heat * (w.sentinel ? 70 : 130));
+  const bC = Math.round((w.sentinel ? 128 : 120) - heat * (w.sentinel ? 88 : 80));
   grad.addColorStop(0, `rgba(${rC},${gC},${bC},${0.34 + heat * 0.22})`);
   grad.addColorStop(1, `rgba(${rC},${gC},${bC},0.03)`);
   ctx.beginPath();
@@ -925,8 +941,8 @@ function drawCone(w, range, fov, meter, alert) {
   ctx.closePath();
   ctx.fillStyle = grad;
   ctx.fill();
-  ctx.strokeStyle = alert ? 'rgba(255,96,96,0.68)' : `rgba(${rC},${gC},${bC},0.32)`;
-  ctx.lineWidth = alert ? 2 : 1.2;
+  ctx.strokeStyle = alert ? 'rgba(255,96,96,0.68)' : w.sentinel ? 'rgba(255,134,116,0.52)' : `rgba(${rC},${gC},${bC},0.32)`;
+  ctx.lineWidth = alert ? 2 : w.sentinel ? 1.5 : 1.2;
   ctx.stroke();
 }
 
@@ -1219,26 +1235,43 @@ function drawGuard(g) {
   ctx.fillStyle = 'rgba(0,0,0,0.4)';
   ctx.beginPath(); ctx.ellipse(0, 13, 15, 6, 0, 0, 6.29); ctx.fill();
   const bob = Math.sin(elapsed * 8 + g.id * 2) * 1.1;
-  // Navy uniform coat with brass buttons, from above.
+  // Navy uniform coat with brass buttons, from above; the Sentinel
+  // wears crimson with a gold rim so he is never mistaken for a watchman.
   const coat = ctx.createRadialGradient(-4, -6, 3, 0, 0, 18);
-  coat.addColorStop(0, g.state === 'alert' ? '#7a3049' : '#3d4f96');
-  coat.addColorStop(1, g.state === 'alert' ? '#4a1c2e' : '#232f5e');
+  coat.addColorStop(0, g.sentinel ? (g.state === 'alert' ? '#e03c55' : '#b82b47') : (g.state === 'alert' ? '#7a3049' : '#3d4f96'));
+  coat.addColorStop(1, g.sentinel ? (g.state === 'alert' ? '#6a1428' : '#561224') : (g.state === 'alert' ? '#4a1c2e' : '#232f5e'));
   ctx.fillStyle = coat;
   ctx.beginPath(); ctx.arc(0, bob * 0.4, 15.5, 0, 6.29); ctx.fill();
-  ctx.strokeStyle = 'rgba(10,14,38,0.85)'; ctx.lineWidth = 1.6; ctx.stroke();
+  ctx.strokeStyle = g.sentinel ? 'rgba(255,198,136,0.8)' : 'rgba(10,14,38,0.85)'; ctx.lineWidth = g.sentinel ? 1.9 : 1.6; ctx.stroke();
   // Shoulder boards.
   for (const s of [-1, 1]) {
     const sx = Math.cos(g.dir + s * 1.85) * 13, sy = Math.sin(g.dir + s * 1.85) * 13;
-    ctx.fillStyle = '#c9a227';
+    ctx.fillStyle = g.sentinel ? '#ffe28a' : '#c9a227';
     ctx.beginPath(); ctx.arc(sx, sy + bob * 0.4, 4.2, 0, 6.29); ctx.fill();
   }
   // Cap with a brass badge, facing the way he looks.
   ctx.fillStyle = '#f0c297';
   ctx.beginPath(); ctx.arc(Math.cos(g.dir) * 5, Math.sin(g.dir) * 5 + bob * 0.4, 6.4, 0, 6.29); ctx.fill();
-  ctx.fillStyle = g.state === 'alert' ? '#5e2438' : '#2c3a6e';
+  ctx.fillStyle = g.sentinel ? (g.state === 'alert' ? '#a12440' : '#7e1d33') : (g.state === 'alert' ? '#5e2438' : '#2c3a6e');
   ctx.beginPath(); ctx.arc(Math.cos(g.dir) * 3.4, Math.sin(g.dir) * 3.4 + bob * 0.4, 7.6, g.dir + 1.7, g.dir + 4.6); ctx.fill();
   ctx.fillStyle = '#ffd98a';
   ctx.beginPath(); ctx.arc(Math.cos(g.dir) * 9.5, Math.sin(g.dir) * 9.5 + bob * 0.4, 2.2, 0, 6.29); ctx.fill();
+  if (g.sentinel) {
+    // A diamond crest on his back: the mark of a pebble-immune Sentinel.
+    const crestX = -Math.cos(g.dir) * 7.5;
+    const crestY = -Math.sin(g.dir) * 7.5 + bob * 0.4;
+    ctx.fillStyle = '#ff6b72';
+    ctx.strokeStyle = '#ffe59c';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(crestX, crestY - 5);
+    ctx.lineTo(crestX + 5, crestY);
+    ctx.lineTo(crestX, crestY + 5);
+    ctx.lineTo(crestX - 5, crestY);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  }
   // Lantern in hand — the source of his cone.
   const lx = Math.cos(g.dir + 0.62) * 17, ly = Math.sin(g.dir + 0.62) * 17 + bob;
   const lg = ctx.createRadialGradient(lx, ly, 1, lx, ly, 26);
@@ -1445,11 +1478,26 @@ function drawAim() {
   ctx.beginPath(); ctx.arc(gx, gy, 2.4, 0, 6.29); ctx.fill();
 }
 
+// A dashed gold ring shows exactly how far running footsteps carry.
+// It vanishes the moment the courier sneaks or stops.
+function drawNoiseRing(p) {
+  if (screen !== 'play' || p.sneak || !p.moving) return;
+  const breathe = 0.55 + Math.sin(elapsed * 9) * 0.13;
+  ctx.save();
+  ctx.strokeStyle = `rgba(255,222,135,${breathe * 0.62})`;
+  ctx.lineWidth = closeViewOn() ? 1.1 : 1.5;
+  ctx.setLineDash([7, 6]);
+  ctx.beginPath();
+  ctx.arc(p.x, p.y, HEAR_RUN, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.restore();
+}
+
 function drawWorld() {
   if (closeViewOn()) {
     drawCloseView({
       ctx, L: level, W, H, HUD, TILE, elapsed, hash, conePolygon, tileAt,
-      fmtTime, drawAim, drawDoor, drawParcel, drawKey, drawCamera, drawHUD, isMuted,
+      fmtTime, drawAim, drawNoiseRing, drawDoor, drawParcel, drawKey, drawCamera, drawHUD, isMuted,
     });
     return;
   }
@@ -1460,6 +1508,7 @@ function drawWorld() {
   drawFloorAndProps();
   for (const c of level.cameras) drawCone(c, c.range, c.fov, c.meter, c.meter > 0.97);
   for (const g of level.guards) drawCone(g, g.range, g.fov, g.meter, g.state === 'alert');
+  drawNoiseRing(level.player);
   drawAim();
   drawCourier(level.player);
   for (const g of level.guards) drawGuard(g);

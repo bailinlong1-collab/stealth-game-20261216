@@ -85,7 +85,7 @@ export const LEVELS = [
   {
     name: 'III · The Moon Gate',
     brief: 'Steal the vault parcel, then escape to the south-east moon gate.',
-    tip: 'Once the parcel moves, a guard shifts to the lamplit east lane — brave the light or detour through the hedges.',
+    tip: 'Once the parcel moves, a crimson Sentinel shifts to the east lane — pebbles cannot move him, so use smoke or the hedges.',
     // The gate moved to the south-east corner: parcel-to-gate used to be a
     // two-cell stroll. Now the lit east lane is short but watched after the
     // theft, and the hedge detour through the courtyard is the quiet way.
@@ -122,6 +122,7 @@ export const LEVELS = [
         parcelPatrol: [[28, 9], [28, 14], [26, 14], [26, 9]],
         parcelTarget: [28, 10],
         speed: 1.05,
+        sentinel: true,
       },
       { patrol: [[13, 7], [13, 5], [16, 5], [16, 7]], speed: 0.95 },
     ],

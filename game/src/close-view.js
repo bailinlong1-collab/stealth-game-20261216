@@ -26,7 +26,7 @@ export function closeCamera(player, W, H, HUD) {
 export function drawCloseView(env) {
   const {
     ctx: c, L, W, H, HUD, TILE, elapsed: t, hash, conePolygon, tileAt,
-    fmtTime, drawAim, drawDoor, drawParcel, drawKey, drawCamera, drawHUD, isMuted,
+    fmtTime, drawAim, drawNoiseRing, drawDoor, drawParcel, drawKey, drawCamera, drawHUD, isMuted,
   } = env;
   const cam = closeCamera(L.player, W, H, HUD);
   const GOLD = '#ffd888';
@@ -254,11 +254,13 @@ export function drawCloseView(env) {
     const fill = gradient(c.createRadialGradient(w.x, w.y, 4, w.x, w.y, w.range),
       hot
         ? ['#ffb851fb', '#ff3914ee', '#ff1633b6', '#fb062b60', '#f9094a20']
-        : ['#ffe78793', '#ffb44846', '#ffb2000c']);
+        : w.sentinel
+          ? ['#ff9c6da8', '#ea445258', '#d4203810']
+          : ['#ffe78793', '#ffb44846', '#ffb2000c']);
     c.save();
-    c.shadowColor = hot ? '#ff183f' : '#ffba24';
-    c.shadowBlur = hot ? 15 : 2;
-    paint(p, fill, hot ? '#ff6250' : '#ffc96077', hot ? 1.45 : 0.65);
+    c.shadowColor = hot ? '#ff183f' : w.sentinel ? '#ff5550' : '#ffba24';
+    c.shadowBlur = hot ? 15 : w.sentinel ? 6 : 2;
+    paint(p, fill, hot ? '#ff6250' : w.sentinel ? '#ff9679aa' : '#ffc96077', hot ? 1.45 : w.sentinel ? 1 : 0.65);
     c.shadowBlur = 0;
     if (hot) {
       // Ember streaks inside an alert cone, clipped to its true shape.
@@ -366,7 +368,7 @@ export function drawCloseView(env) {
       c.restore();
     }
     shape('M-11 -7 L-20 11 Q-7 17 10 10 L11 -4Z',
-      vGrad(-5, 16, hot ? '#d43045' : '#304987', '#281934'), coat, 0.95);
+      vGrad(-5, 16, hot ? '#d43045' : g.sentinel ? '#b82b47' : '#304987', g.sentinel ? '#441122' : '#281934'), coat, 0.95);
     shape('M-11 1 L8 8 M-4 -3 L-4 10', null, '#171225', 2.6);
     for (let i = 0; i < 3; i++) oval(2, 1 + i * 3, 1, 1, trim);
     shape('M-13 -5 Q-20 -2 -17 6 L-8 2 L-7 -4Z', trim, '#421e2e', 1);
@@ -374,10 +376,14 @@ export function drawCloseView(env) {
     box(-10, -15, 23, 15, 6, '#100d21', coat, 1);
     shape('M0 -11 L6 -9 L6 -7 L1 -8Z M12 -11 L9 -9 L9 -7 L12 -8Z', '#fff1b4');
     shape('M-14 -14 Q-21 -22 -11 -24 Q1 -28 10 -23 L15 -16 L-2 -11Z',
-      vGrad(-25, 13, hot ? '#ea2944' : '#343c8d', '#201532'), coat, 1);
+      vGrad(-25, 13, hot ? '#ea2944' : g.sentinel ? '#a82442' : '#343c8d', g.sentinel ? '#341122' : '#201532'), coat, 1);
     shape('M-13 -15 L11 -19 L18 -14 L-2 -10 L-12 -11Z', '#1d1a35', trim, 0.95);
     shape('M0 -20 L4 -24 L8 -20 L5 -15 L2 -15Z', trim, '#58303e', 0.5);
     sparkle(4, -20, 1.9, '#fff7d0');
+    if (g.sentinel) {
+      // Diamond crest on the chest, clear of the suspicion bar.
+      shape('M-4.5 -2 L0 2.5 L-4.5 7 L-9 2.5Z', '#ff5b66', '#ffe59c', 0.9);
+    }
     if (hot || g.state === 'investigate' || g.meter > 0.03) {
       glow(0, -39, 21, hot ? '#ff001ac8' : '#ffd88756');
       if (hot) {
@@ -580,6 +586,7 @@ export function drawCloseView(env) {
     if (onScreen(w.x, w.y, w.range)) visionCone(w);
   }
   for (const lamp of L.lamps) if (onScreen(lamp.x, lamp.y)) lantern(lamp.x, lamp.y, 0.86);
+  drawNoiseRing(L.player);
   drawAim();
   for (const w of L.cameras) if (onScreen(w.x, w.y)) drawCamera(w);
   for (const g of L.guards) if (onScreen(g.x, g.y, 60)) guard(g);
